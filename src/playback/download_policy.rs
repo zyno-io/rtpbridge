@@ -5,6 +5,8 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use ipnet::IpNet;
 use reqwest::{Client, Response, Url};
 
+use crate::net::address_policy::is_public_address;
+
 #[derive(Clone, Debug, Default)]
 pub struct DownloadPolicy {
     origins: Vec<String>,
@@ -68,7 +70,7 @@ impl DownloadPolicy {
         if self.loopback_only {
             return ip.is_loopback();
         }
-        self.networks.iter().any(|network| network.contains(&ip)) || public_address(ip)
+        self.networks.iter().any(|network| network.contains(&ip)) || is_public_address(ip)
     }
 
     pub async fn response(
@@ -207,38 +209,6 @@ fn validate_url(url: &Url) -> anyhow::Result<()> {
         anyhow::bail!("playback requires an HTTP(S) URL without userinfo or fragment");
     }
     Ok(())
-}
-
-fn public_address(ip: IpAddr) -> bool {
-    const V4_DENY: &[&str] = &[
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.0.2.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    ];
-    match ip {
-        IpAddr::V4(_) => !V4_DENY.iter().any(|cidr| {
-            cidr.parse::<IpNet>()
-                .expect("constant network")
-                .contains(&ip)
-        }),
-        IpAddr::V6(_) => {
-            "2000::/3".parse::<IpNet>().unwrap().contains(&ip)
-                && !["2001::/23", "2001:db8::/32", "2002::/16"]
-                    .iter()
-                    .any(|cidr| cidr.parse::<IpNet>().unwrap().contains(&ip))
-        }
-    }
 }
 
 #[cfg(test)]

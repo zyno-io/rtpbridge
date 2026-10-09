@@ -15,6 +15,7 @@ pub(crate) fn is_public_address(ip: IpAddr) -> bool {
             "172.16.0.0/12",
             "192.0.0.0/24",
             "192.0.2.0/24",
+            "192.88.99.0/24",
             "192.168.0.0/16",
             "198.18.0.0/15",
             "198.51.100.0/24",
@@ -29,7 +30,7 @@ pub(crate) fn is_public_address(ip: IpAddr) -> bool {
     static V6_PUBLIC: LazyLock<IpNet> =
         LazyLock::new(|| "2000::/3".parse().expect("constant network"));
     static V6_DENY: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
-        ["2001::/23", "2001:db8::/32", "2002::/16"]
+        ["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"]
             .iter()
             .map(|cidr| cidr.parse().expect("constant network"))
             .collect()
@@ -70,6 +71,7 @@ mod tests {
             "172.16.0.1",
             "192.0.0.1",
             "192.0.2.1",
+            "192.88.99.1",
             "192.168.1.1",
             "198.18.0.1",
             "198.51.100.1",
@@ -83,6 +85,7 @@ mod tests {
             "ff02::1",
             "2001:db8::1",
             "2002::1",
+            "3fff::1",
             "::ffff:10.0.0.1",
         ] {
             assert!(!is_public_address(address.parse().unwrap()), "{address}");

@@ -740,6 +740,36 @@ async fn private_sdp_peer_waits_for_validated_media_after_reanswer() {
 }
 
 #[tokio::test]
+async fn reinvite_rechecks_public_and_private_send_readiness() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let mut ep = RtpEndpoint::new(EndpointId::new_v4(), EndpointDirection::SendRecv, pair);
+    ep.accept_answer(&make_sdp_with_mux(30000, true).replace("10.0.0.1", "8.8.8.8"))
+        .unwrap();
+    assert!(ep.outbound_rtp_is_ready());
+
+    let actual_source: SocketAddr = "8.8.4.4:40000".parse().unwrap();
+    assert!(ep.handle_rtp(&make_rtp_packet(42), actual_source).is_some());
+    ep.update_remote_sdp(&make_sdp_with_mux(31000, true))
+        .unwrap();
+    assert!(ep.remote_ssrc.is_none());
+    assert!(!ep.addr_locked);
+    assert!(
+        !ep.outbound_rtp_is_ready(),
+        "a previously learned peer must not enable a new private destination"
+    );
+
+    ep.update_remote_sdp(&make_sdp_with_mux(32000, true).replace("10.0.0.1", "8.8.8.8"))
+        .unwrap();
+    assert!(ep.remote_ssrc.is_none());
+    assert!(
+        ep.outbound_rtp_is_ready(),
+        "a new public destination can receive before sending"
+    );
+}
+
+#[tokio::test]
 async fn private_sdp_drops_outbound_rtp_until_validated_packet_latches_peer() {
     let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
         .unwrap();

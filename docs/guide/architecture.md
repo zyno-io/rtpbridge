@@ -57,6 +57,22 @@ Outbound RTP can start before the peer sends its first packet when the negotiate
 
 Separate RTCP latches its own source and port, allowing NAT mappings that do not preserve RTP-plus-one. If `rtcp-mux` is negotiated, RTP and RTCP instead share the one pinned tuple.
 
+Controllers may opt a plain RTP/SRTP endpoint into trusted-peer mode with
+`symmetric_rtp: false` when both peers' SDP is authored by managed media servers.
+This mode sends to the SDP tuple immediately, including private addresses, and
+accepts RTP and RTCP only from their exact negotiated tuples. It never learns a
+different NAT tuple, even after direction resets. SRTP authentication and packet
+validation still apply; the remote SSRC and RTCP receive state are learned only
+from real inbound packets.
+
+Creation defaults to symmetric RTP. Accepted answer and re-INVITE commands can
+change the mode together with new validated SDP; omitting the flag preserves the
+current mode. Invalid SDP leaves the mode unchanged. A controller must explicitly
+restore `symmetric_rtp: true` when a previously trusted endpoint changes to an
+ordinary phone or carrier peer. This is a controller trust assertion, not a
+property inferred from an SDP address. `server.info` advertises `trusted_rtp_peer`
+so controllers can require support before sending the opt-in flag.
+
 ### One Task Per Session
 
 All endpoints in a session share a single tokio task. Media routing between endpoints is a function call, not cross-task messaging. This avoids `Arc<Mutex<>>` on str0m `Rtc` instances and keeps latency minimal.

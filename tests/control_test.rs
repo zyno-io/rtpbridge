@@ -142,6 +142,14 @@ async fn test_server_info() {
         "test server binds a single IPv4 media address: {resp}"
     );
 
+    assert!(
+        resp["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("trusted_rtp_peer"))
+    );
+
     ws.close(None).await.ok();
 }
 

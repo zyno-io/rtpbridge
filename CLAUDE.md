@@ -9,6 +9,20 @@ cargo build
 cargo test
 ```
 
+## Candidate CI images
+
+Feature-branch image builds always publish a commit-specific `:$CI_COMMIT_SHA`
+tag. To build a review candidate without updating the shared `:canary` tag, pass
+the candidate-only variable on every branch push:
+
+```bash
+git push -o ci.variable=RTPBRIDGE_CANDIDATE_ONLY=1 origin HEAD
+```
+
+This keeps the normal CI checks and image version verification enabled. Without
+that variable set to `1`, feature branches also publish `:canary` as usual.
+Main, release, and mirror jobs retain their existing behavior.
+
 ## Architecture
 
 - **Control plane**: WebSocket JSON (tokio-tungstenite) on configurable port

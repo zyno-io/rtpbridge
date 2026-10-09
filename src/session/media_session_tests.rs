@@ -2173,6 +2173,7 @@ async fn codec_winner_answer_preserves_dynamic_payloads_and_directional_opus_con
         .handle_command(
             SessionCommand::CreateOffer {
                 reply,
+                symmetric_rtp: true,
                 direction: EndpointDirection::Inactive,
                 endpoint_type: EndpointType::Rtp,
                 srtp: false,
@@ -2221,6 +2222,7 @@ async fn codec_winner_answer_preserves_dynamic_payloads_and_directional_opus_con
         .handle_command(
             SessionCommand::CreateFromOffer {
                 reply,
+                symmetric_rtp: true,
                 sdp: caller_offer,
                 direction: EndpointDirection::SendRecv,
                 expected_type: Some(EndpointType::Rtp),

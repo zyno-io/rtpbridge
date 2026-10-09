@@ -166,13 +166,17 @@ build:canary:
   script: |
     buildah bud \
       --build-arg BUILD_VERSION="${BUILD_VERSION}" \
-      -t ${CI_REGISTRY_IMAGE}:canary \
+      -t "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" \
       .
-    verify_ctr="$(buildah from "${CI_REGISTRY_IMAGE}:canary")"
+    verify_ctr="$(buildah from "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}")"
     buildah run "$verify_ctr" -- rtpbridge --version | tee image-version.txt
     grep -Fx "rtpbridge ${BUILD_VERSION}" image-version.txt
     buildah rm "$verify_ctr"
-    buildah push ${CI_REGISTRY_IMAGE}:canary
+    buildah push "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}"
+    if [ "${RTPBRIDGE_CANDIDATE_ONLY:-0}" != "1" ]; then
+      buildah tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" "${CI_REGISTRY_IMAGE}:canary"
+      buildah push "${CI_REGISTRY_IMAGE}:canary"
+    fi
 
 build:main:
   extends: .build-base

@@ -26,6 +26,7 @@ use crate::media::rtp::RtpHeader;
 use crate::media::sdp::{self, SdpCodec, SdpCrypto};
 use crate::media::srtp::{MAX_SRTP_PACKETS_PER_MASTER_KEY, SrtcpContext, SrtpContext};
 use crate::metrics::Metrics;
+use crate::net::address_policy::is_public_address;
 use crate::net::socket_pool::SocketPair;
 
 /// Build inbound SRTP and SRTCP contexts from a remote SDES attribute.
@@ -947,9 +948,9 @@ impl RtpEndpoint {
         // A new answer deliberately reopens symmetric-RTP latching. The first
         // validated packet after this point establishes the exact peer tuple.
         self.reset_addr_lock();
-        // Do not send to the newly advertised address until it has produced
-        // valid media. It may be a private pre-NAT SDP address, and an old SSRC
-        // must not keep outbound RTP enabled across the new negotiation.
+        // Re-evaluate send readiness for the newly advertised address. Public
+        // SDP peers can receive first; private pre-NAT addresses must produce
+        // valid media, and an old SSRC must not bypass that check.
         self.remote_ssrc = None;
 
         Ok(())
@@ -1057,9 +1058,8 @@ impl RtpEndpoint {
         // Forget the remote SSRC so it's relearned from the next inbound packet.
         // Phones often switch SSRC across hold/unhold (and always do after RTCP BYE),
         // so trusting the old SSRC for outbound RTCP reports would be wrong. The
-        // remote_ssrc.is_none() gate in write_rtp() also doubles as a NAT-safety
-        // check: we won't send outbound media to the new address until we've
-        // confirmed the peer is actually there by receiving a packet from them.
+        // Clearing the SSRC also re-applies the private-address NAT guard:
+        // private SDP destinations must produce validated media before sending.
         self.remote_ssrc = None;
 
         // Build the answer SDP. send_codec goes first so the peer sends us the
@@ -1519,11 +1519,18 @@ impl RtpEndpoint {
         anchor
     }
 
+    fn outbound_rtp_is_ready(&self) -> bool {
+        self.remote_ssrc.is_some()
+            || self
+                .remote_rtp_addr
+                .is_some_and(|remote| is_public_address(remote.ip()))
+    }
+
     /// Write an RTP packet out through this endpoint.
     ///
     /// Returns `Ok(Some(unencrypted_bytes))` with the wire-format RTP packet that
     /// was sent (pre-SRTP-encryption) so the caller can feed it to a recording
-    /// tap. Returns `Ok(None)` when the packet was skipped (no remote SSRC yet).
+    /// tap. Returns `Ok(None)` while an unverified private SDP peer has not sent RTP.
     /// Errors out only on hard send failures.
     pub async fn write_rtp(
         &mut self,
@@ -1534,11 +1541,10 @@ impl RtpEndpoint {
             .remote_rtp_addr
             .ok_or_else(|| anyhow::anyhow!("No remote RTP address"))?;
 
-        // Don't send until we've received at least one inbound packet.
-        // The SDP address may be a private IP behind NAT; sending to it
-        // before symmetric RTP has learned the real address can poison
-        // ARP/MAC tables on multi-homed hosts (e.g., Multus + CNI).
-        if self.remote_ssrc.is_none() {
+        // Receive-first public carrier gateways need caller media to start.
+        // Private/special-use SDP addresses still wait for symmetric RTP to
+        // learn the actual tuple, avoiding pre-NAT traffic on local interfaces.
+        if !self.outbound_rtp_is_ready() {
             return Ok(None);
         }
 

@@ -687,6 +687,92 @@ fn make_rtp_packet(ssrc: u32) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn public_sdp_peer_can_receive_before_sending_rtp() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let mut ep = RtpEndpoint::new(EndpointId::new_v4(), EndpointDirection::SendRecv, pair);
+    let answer = make_sdp_with_mux(30000, true).replace("10.0.0.1", "8.8.8.8");
+    ep.accept_answer(&answer).unwrap();
+
+    assert!(
+        ep.outbound_rtp_is_ready(),
+        "a receive-first public carrier must hear caller media"
+    );
+    assert!(
+        ep.remote_ssrc.is_none(),
+        "sending first must not fabricate receive identity"
+    );
+    assert!(
+        !ep.addr_locked,
+        "sending first must not lock the receive tuple"
+    );
+
+    let actual_source: SocketAddr = "8.8.4.4:40000".parse().unwrap();
+    assert!(ep.handle_rtp(&make_rtp_packet(42), actual_source).is_some());
+    assert_eq!(ep.remote_rtp_addr, Some(actual_source));
+    assert!(
+        ep.addr_locked,
+        "validated inbound media still establishes the tuple"
+    );
+}
+
+#[tokio::test]
+async fn private_sdp_peer_waits_for_validated_media_after_reanswer() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let mut ep = RtpEndpoint::new(EndpointId::new_v4(), EndpointDirection::SendRecv, pair);
+    ep.accept_answer(&make_sdp_with_mux(30000, true)).unwrap();
+    assert!(!ep.outbound_rtp_is_ready());
+
+    let actual_source: SocketAddr = "8.8.8.8:40000".parse().unwrap();
+    assert!(ep.handle_rtp(&make_rtp_packet(42), actual_source).is_some());
+    assert!(ep.outbound_rtp_is_ready());
+
+    ep.accept_answer(&make_sdp_with_mux(31000, true)).unwrap();
+    assert!(
+        !ep.outbound_rtp_is_ready(),
+        "an old SSRC must not bypass a new private SDP destination"
+    );
+    assert!(ep.handle_rtp(&make_rtp_packet(43), actual_source).is_some());
+    assert!(ep.outbound_rtp_is_ready());
+}
+
+#[tokio::test]
+async fn private_sdp_drops_outbound_rtp_until_validated_packet_latches_peer() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let mut ep = RtpEndpoint::new(EndpointId::new_v4(), EndpointDirection::SendRecv, pair);
+    ep.accept_answer(&make_sdp_with_mux(30000, true)).unwrap();
+    let packet = RoutedRtpPacket {
+        source_endpoint_id: EndpointId::new_v4(),
+        payload_type: 0,
+        sequence_number: 1,
+        timestamp: 160,
+        ssrc: 42,
+        marker: false,
+        payload: vec![0xff; 160],
+    };
+    let metrics = Metrics::new();
+    assert!(ep.write_rtp(&packet, &metrics).await.unwrap().is_none());
+    assert_eq!(ep.stats.outbound_packets, 0);
+
+    assert!(ep.handle_rtp(&make_rtp_packet(43), peer_addr).is_some());
+    let sent = ep.write_rtp(&packet, &metrics).await.unwrap().unwrap();
+    let mut received = [0u8; 256];
+    let (length, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received[..length], sent.as_slice());
+    assert_eq!(ep.stats.outbound_packets, 1);
+}
+
+#[tokio::test]
 async fn test_wildcard_source_latches_public_nat_tuple() {
     let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51810, 51910)
         .unwrap();

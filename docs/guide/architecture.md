@@ -53,6 +53,8 @@ Plain RTP/SRTP endpoints allocate an even/odd pair from `rtp_port_range` for RTP
 
 Plain RTP and SDES-SRTP endpoints use symmetric RTP with first-packet tuple latching for NAT traversal. The SDP address is the initial send target, but the first valid inbound packet from an allowed initial source overrides it and pins the exact IP and port. The default source policy permits any initial IP, so direct clients behind arbitrary NATs can establish media; deployments can restrict initial sources to the SDP IP or trusted relay CIDRs through `rtp_source_networks`. A tuple stays pinned until an accepted SDP renegotiation or an explicit direction reset, so later packets cannot autonomously migrate the call.
 
+Outbound RTP can start before the peer sends its first packet when the negotiated SDP destination is a public unicast address. This lets receive-first carrier gateways hear the caller without waiting for return media. Private and special-use SDP destinations still require a validated inbound RTP packet to establish their actual tuple before any media is sent; this avoids transmitting to an unverified pre-NAT address. Accepted SDP renegotiation clears the remote SSRC and applies the same destination check again. Sending first neither invents a remote SSRC nor locks the receive tuple, and inbound source validation remains unchanged.
+
 Separate RTCP latches its own source and port, allowing NAT mappings that do not preserve RTP-plus-one. If `rtcp-mux` is negotiated, RTP and RTCP instead share the one pinned tuple.
 
 ### One Task Per Session

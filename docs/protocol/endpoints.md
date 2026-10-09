@@ -353,6 +353,9 @@ Change endpoint direction policy in the routing table.
 - Explicit directions (`sendrecv`, `sendonly`, `recvonly`, `inactive`) set a manual override.
 - `auto` clears the manual override.
 
+WebRTC sender identity on activation and resumption follows the
+[sender epoch invariant](../guide/architecture.md#sans-i-o-webrtc-str0m).
+
 **Direction convention (peer-perspective).** Endpoint direction is expressed from
 the *peer's* point of view — identical to the SDP `a=` attribute the peer
 negotiated — and is the single convention used across the whole media plane

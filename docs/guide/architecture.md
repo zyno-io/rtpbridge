@@ -43,6 +43,15 @@ The session task may batch-drain its packet channel, but each WebRTC datagram is
 followed by an endpoint-local output drain before the next WebRTC datagram can
 be handled.
 
+A WebRTC sender epoch retains its current SSRC while no outbound RTP has been
+written. Initial activation of a prepared endpoint preserves the SSRC advertised
+in SDP so the receiver can bind its initial media stream. Repeated activation
+before another RTP write also preserves the current epoch. Once the current
+epoch has an outbound RTP write, resuming transmission rotates the SSRC and
+resets the outbound sequence/timestamp timeline so the receiver can anchor the
+resumed audio. This boundary is an RTP write, not proof that a packet reached
+the socket.
+
 ### Per-Endpoint Sockets
 
 Each socket-backed endpoint binds its own UDP socket(s) rather than sharing a mux. Session-created WebRTC endpoints bind one socket per configured media address family, with ICE multiplexing RTP/RTCP and DTLS/SRTP on that port. Both offer and answer creation use the inclusive `rtp_port_range` by default; optional `webrtc_port_range` overrides it for WebRTC only. `MediaBindings` carries the effective range for managers created directly or from configuration. Allocation starts at a random port, scans each port at most once, and skips addresses already in use. Exhaustion or another bind error fails endpoint creation; it never falls back outside the effective range. ICE host candidates advertise the actual bound socket addresses. A failed dual-stack allocation drops any sockets already bound for that endpoint.

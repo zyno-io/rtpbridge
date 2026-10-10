@@ -66,6 +66,8 @@ pub struct RtpEndpoint {
     pub remote_rtcp_addr: Option<SocketAddr>,
     pub source_networks: Arc<[ipnet::IpNet]>,
     rtcp_addr_locked: bool,
+    /// SDP tuple policy, changed only together with an accepted remote SDP.
+    symmetric_rtp: bool,
 
     /// Our SSRC for outgoing RTP
     pub our_ssrc: u32,
@@ -198,6 +200,7 @@ impl RtpEndpoint {
             remote_rtcp_addr: None,
             source_networks: crate::config::default_rtp_source_networks().into(),
             rtcp_addr_locked: false,
+            symmetric_rtp: true,
             our_ssrc: rand::random(),
             remote_ssrc: None,
             codecs: Vec::new(),
@@ -446,6 +449,30 @@ impl RtpEndpoint {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_offer_with_codec_and_rtp_mode(
+        id: EndpointId,
+        direction: EndpointDirection,
+        offer_sdp: &str,
+        socket_pair: SocketPair,
+        bind_ip: std::net::IpAddr,
+        packet_tx: mpsc::Sender<InboundPacket>,
+        codec: Option<&str>,
+        symmetric_rtp: bool,
+    ) -> anyhow::Result<(Self, String)> {
+        let (mut endpoint, answer) = Self::from_offer_with_codec(
+            id,
+            direction,
+            offer_sdp,
+            socket_pair,
+            bind_ip,
+            packet_tx,
+            codec,
+        )?;
+        endpoint.symmetric_rtp = symmetric_rtp;
+        Ok((endpoint, answer))
+    }
+
     pub fn from_offer_with_codec(
         id: EndpointId,
         direction: EndpointDirection,
@@ -606,7 +633,31 @@ impl RtpEndpoint {
         Ok((endpoint, answer))
     }
 
-    /// Create an SDP offer
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_offer_with_rtp_mode(
+        id: EndpointId,
+        direction: EndpointDirection,
+        socket_pair: SocketPair,
+        bind_ip: std::net::IpAddr,
+        codecs: &[SdpCodec],
+        media_security: RtpMediaSecurity,
+        packet_tx: mpsc::Sender<InboundPacket>,
+        symmetric_rtp: bool,
+    ) -> anyhow::Result<(Self, String)> {
+        let (mut endpoint, offer) = Self::create_offer(
+            id,
+            direction,
+            socket_pair,
+            bind_ip,
+            codecs,
+            media_security,
+            packet_tx,
+        )?;
+        endpoint.symmetric_rtp = symmetric_rtp;
+        Ok((endpoint, offer))
+    }
+
+    /// Create an SDP offer with the default symmetric RTP policy.
     pub fn create_offer(
         id: EndpointId,
         direction: EndpointDirection,
@@ -749,6 +800,18 @@ impl RtpEndpoint {
         if let Some(srtcp) = srtcp {
             srtcp.tighten_packet_lifetime(packet_lifetime);
         }
+    }
+
+    pub fn accept_answer_with_rtp_mode(
+        &mut self,
+        answer_sdp: &str,
+        symmetric_rtp: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.accept_answer(answer_sdp)?;
+        if let Some(mode) = symmetric_rtp {
+            self.symmetric_rtp = mode;
+        }
+        Ok(())
     }
 
     pub fn accept_answer(&mut self, answer_sdp: &str) -> anyhow::Result<()> {
@@ -967,6 +1030,18 @@ impl RtpEndpoint {
     /// outbound codec from the first PT in the answer; without reordering they
     /// would switch to the offerer's preferred codec while we keep sending the
     /// originally-negotiated one, causing one-way audio after hold/unhold.
+    pub fn update_remote_sdp_with_rtp_mode(
+        &mut self,
+        sdp: &str,
+        symmetric_rtp: Option<bool>,
+    ) -> anyhow::Result<String> {
+        let answer = self.update_remote_sdp(sdp)?;
+        if let Some(mode) = symmetric_rtp {
+            self.symmetric_rtp = mode;
+        }
+        Ok(answer)
+    }
+
     pub fn update_remote_sdp(&mut self, sdp: &str) -> anyhow::Result<String> {
         let parsed = sdp::parse_sdp(sdp);
         parsed.validate_plain_offer()?;
@@ -1133,6 +1208,14 @@ impl RtpEndpoint {
         let Some(expected) = expected else {
             return false;
         };
+        if !self.symmetric_rtp {
+            let reset_at = if rtcp && !self.rtcp_mux {
+                self.rtcp_latch_reset_at
+            } else {
+                self.rtp_latch_reset_at
+            };
+            return source == expected && received_at >= reset_at;
+        }
         let locked = if rtcp && !self.rtcp_mux {
             self.rtcp_addr_locked
         } else {
@@ -1276,7 +1359,7 @@ impl RtpEndpoint {
         // Symmetric RTP: the first validated packet after endpoint creation or
         // an explicit reset establishes the exact address and port. Do not
         // autonomously migrate a call after that point, even for SRTP.
-        if !self.addr_locked {
+        if self.symmetric_rtp && !self.addr_locked {
             if self.remote_rtp_addr != Some(source) {
                 tracing::info!(
                     endpoint_id = %self.id,
@@ -1375,11 +1458,13 @@ impl RtpEndpoint {
         if !rtcp::valid_compound(&plain) {
             return (None, None);
         }
-        self.remote_rtcp_addr = Some(source);
-        self.rtcp_addr_locked = true;
-        if self.rtcp_mux {
-            self.remote_rtp_addr = Some(source);
-            self.addr_locked = true;
+        if self.symmetric_rtp {
+            self.remote_rtcp_addr = Some(source);
+            self.rtcp_addr_locked = true;
+            if self.rtcp_mux {
+                self.remote_rtp_addr = Some(source);
+                self.addr_locked = true;
+            }
         }
         let packets = rtcp::parse_rtcp(&plain);
         let mut bye_result = None;
@@ -1520,7 +1605,8 @@ impl RtpEndpoint {
     }
 
     fn outbound_rtp_is_ready(&self) -> bool {
-        self.remote_ssrc.is_some()
+        !self.symmetric_rtp
+            || self.remote_ssrc.is_some()
             || self
                 .remote_rtp_addr
                 .is_some_and(|remote| is_public_address(remote.ip()))
@@ -1530,7 +1616,8 @@ impl RtpEndpoint {
     ///
     /// Returns `Ok(Some(unencrypted_bytes))` with the wire-format RTP packet that
     /// was sent (pre-SRTP-encryption) so the caller can feed it to a recording
-    /// tap. Returns `Ok(None)` while an unverified private SDP peer has not sent RTP.
+    /// tap. Returns `Ok(None)` while a symmetric-RTP endpoint has an unverified
+    /// private SDP peer that has not sent RTP. Trusted peers use their SDP tuple.
     /// Errors out only on hard send failures.
     pub async fn write_rtp(
         &mut self,
@@ -1541,9 +1628,9 @@ impl RtpEndpoint {
             .remote_rtp_addr
             .ok_or_else(|| anyhow::anyhow!("No remote RTP address"))?;
 
-        // Receive-first public carrier gateways need caller media to start.
-        // Private/special-use SDP addresses still wait for symmetric RTP to
-        // learn the actual tuple, avoiding pre-NAT traffic on local interfaces.
+        // Public carrier gateways and explicitly trusted SDP peers may receive
+        // first. Ordinary private peers wait for validated inbound media to
+        // avoid sending to an unverified pre-NAT tuple.
         if !self.outbound_rtp_is_ready() {
             return Ok(None);
         }

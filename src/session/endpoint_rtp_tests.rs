@@ -2065,3 +2065,233 @@ async fn double_check_osrtp_cannot_downgrade_after_a_secure_answer() {
     assert!(endpoint.srtp_tx.is_some() && endpoint.srtp_rx.is_some());
     assert!(endpoint.srtcp_tx.is_some() && endpoint.srtcp_rx.is_some());
 }
+
+async fn trusted_rtp_test_pair(
+    symmetric_rtp: bool,
+    security: RtpMediaSecurity,
+) -> (RtpEndpoint, RtpEndpoint, mpsc::Receiver<InboundPacket>) {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 58000, 58100)
+        .unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    let (mut caller, offer) = RtpEndpoint::create_offer_with_rtp_mode(
+        EndpointId::new_v4(),
+        EndpointDirection::SendRecv,
+        pool.allocate_pair().await.unwrap(),
+        "127.0.0.1".parse().unwrap(),
+        &[sdp::CODEC_PCMU, sdp::CODEC_TELEPHONE_EVENT],
+        security,
+        tx.clone(),
+        symmetric_rtp,
+    )
+    .unwrap();
+    let (callee, answer) = RtpEndpoint::from_offer_with_codec_and_rtp_mode(
+        EndpointId::new_v4(),
+        EndpointDirection::SendRecv,
+        &offer,
+        pool.allocate_pair().await.unwrap(),
+        "127.0.0.1".parse().unwrap(),
+        tx,
+        None,
+        symmetric_rtp,
+    )
+    .unwrap();
+    caller.accept_answer(&answer).unwrap();
+    (caller, callee, rx)
+}
+
+fn trusted_rtp_test_packet() -> RoutedRtpPacket {
+    RoutedRtpPacket {
+        source_endpoint_id: EndpointId::new_v4(),
+        payload_type: 0,
+        sequence_number: 1,
+        timestamp: 160,
+        ssrc: 42,
+        marker: false,
+        payload: vec![0xff; 160],
+    }
+}
+
+#[tokio::test]
+async fn trusted_rtp_fresh_peers_send_before_either_receives_rtp() {
+    for security in [RtpMediaSecurity::PlainRtp, RtpMediaSecurity::Srtp] {
+        let (mut caller, mut callee, mut packets) = trusted_rtp_test_pair(false, security).await;
+        let metrics = Metrics::new();
+        let packet = trusted_rtp_test_packet();
+        if security == RtpMediaSecurity::Srtp {
+            assert!(
+                caller
+                    .handle_rtp(&make_rtp_packet(99), callee.local_rtp_addr)
+                    .is_none()
+            );
+            assert!(
+                callee
+                    .handle_rtp(&make_rtp_packet(99), caller.local_rtp_addr)
+                    .is_none()
+            );
+        }
+        assert!(caller.write_rtp(&packet, &metrics).await.unwrap().is_some());
+        assert!(callee.write_rtp(&packet, &metrics).await.unwrap().is_some());
+        assert_eq!(caller.remote_ssrc, None);
+        assert_eq!(callee.remote_ssrc, None);
+        assert_eq!(caller.stats.inbound_packets, 0);
+        assert_eq!(callee.stats.inbound_packets, 0);
+        assert!(caller.maybe_send_rtcp(&metrics).await.unwrap().is_none());
+        assert!(callee.maybe_send_rtcp(&metrics).await.unwrap().is_none());
+
+        for _ in 0..2 {
+            let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let endpoint = if received.endpoint_id == caller.id {
+                &mut caller
+            } else {
+                assert_eq!(received.endpoint_id, callee.id);
+                &mut callee
+            };
+            assert!(
+                endpoint
+                    .handle_rtp_at(&received.data, received.source, received.recv_at)
+                    .is_some()
+            );
+        }
+        assert_eq!(caller.remote_ssrc, Some(callee.our_ssrc));
+        assert_eq!(callee.remote_ssrc, Some(caller.our_ssrc));
+        assert_eq!(caller.remote_rtp_addr, Some(callee.local_rtp_addr));
+        assert_eq!(callee.remote_rtp_addr, Some(caller.local_rtp_addr));
+        assert_eq!(caller.stats.inbound_packets, 1);
+        assert_eq!(callee.stats.inbound_packets, 1);
+    }
+}
+
+#[tokio::test]
+async fn trusted_rtp_default_fresh_private_peers_still_wait_for_inbound() {
+    let (mut caller, mut callee, mut packets) =
+        trusted_rtp_test_pair(true, RtpMediaSecurity::PlainRtp).await;
+    let metrics = Metrics::new();
+    let packet = trusted_rtp_test_packet();
+    assert!(caller.write_rtp(&packet, &metrics).await.unwrap().is_none());
+    assert!(callee.write_rtp(&packet, &metrics).await.unwrap().is_none());
+    assert_eq!(caller.stats.outbound_packets, 0);
+    assert_eq!(callee.stats.outbound_packets, 0);
+    assert!(packets.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn trusted_rtp_pins_rtp_and_separate_rtcp_after_direction_reset() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 58000, 58100)
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let offer =
+        make_sdp_with_mux(30000, false).replace("10.0.0.1", "127.0.0.1") + "a=rtcp:30009\r\n";
+    let (mut caller, _) = RtpEndpoint::from_offer_with_codec_and_rtp_mode(
+        EndpointId::new_v4(),
+        EndpointDirection::SendRecv,
+        &offer,
+        pool.allocate_pair().await.unwrap(),
+        "127.0.0.1".parse().unwrap(),
+        tx,
+        None,
+        false,
+    )
+    .unwrap();
+    caller.source_networks = vec!["0.0.0.0/0".parse().unwrap()].into();
+    let expected_rtp = caller.remote_rtp_addr.unwrap();
+    let expected_rtcp = caller.remote_rtcp_addr.unwrap();
+    let foreign_rtp = SocketAddr::new(expected_rtp.ip(), expected_rtp.port() + 10);
+    let foreign_rtcp = SocketAddr::new(expected_rtcp.ip(), expected_rtcp.port() + 10);
+    let rr = [0x80, 201, 0, 1, 0, 0, 0, 42];
+    for _ in 0..2 {
+        assert!(
+            caller
+                .handle_rtp(&make_rtp_packet(42), foreign_rtp)
+                .is_none()
+        );
+        assert!(
+            caller
+                .handle_rtp(&make_rtp_packet(42), "127.0.0.2:30000".parse().unwrap())
+                .is_none()
+        );
+        assert!(caller.handle_rtcp(&rr, foreign_rtcp).1.is_none());
+        assert_eq!(caller.remote_rtp_addr, Some(expected_rtp));
+        assert_eq!(caller.remote_rtcp_addr, Some(expected_rtcp));
+        assert!(
+            caller
+                .handle_rtp(&make_rtp_packet(42), expected_rtp)
+                .is_some()
+        );
+        assert!(caller.handle_rtcp(&rr, expected_rtcp).1.is_some());
+        caller.reset_addr_lock();
+    }
+    assert!(!caller.symmetric_rtp);
+}
+
+#[tokio::test]
+async fn trusted_rtp_reinvite_preserves_mode_and_pins_new_mux_tuple() {
+    let (mut caller, callee, _) = trusted_rtp_test_pair(false, RtpMediaSecurity::PlainRtp).await;
+    let old = callee.local_rtp_addr;
+    let offer = make_sdp_with_mux(old.port() + 20, true).replace("10.0.0.1", "127.0.0.1");
+    caller
+        .update_remote_sdp_with_rtp_mode(&offer, None)
+        .unwrap();
+    let expected = sdp::parse_sdp(&offer).remote_addr.unwrap();
+    assert!(!caller.symmetric_rtp);
+    assert!(caller.outbound_rtp_is_ready());
+    assert_eq!(caller.remote_ssrc, None);
+    let rr = [0x80, 201, 0, 1, 0, 0, 0, 42];
+    assert!(caller.handle_rtp(&make_rtp_packet(42), old).is_none());
+    assert!(caller.handle_rtcp(&rr, old).1.is_none());
+    assert!(caller.handle_rtcp(&rr, expected).1.is_some());
+    assert_eq!(
+        caller.remote_ssrc, None,
+        "RTCP must not invent RTP identity"
+    );
+    assert!(caller.handle_rtp(&make_rtp_packet(42), expected).is_some());
+    assert_eq!(caller.remote_rtp_addr, Some(expected));
+    assert_eq!(caller.remote_rtcp_addr, Some(expected));
+}
+
+#[tokio::test]
+async fn trusted_rtp_mode_changes_only_with_successful_remote_sdp() {
+    let (mut caller, callee, _) = trusted_rtp_test_pair(false, RtpMediaSecurity::PlainRtp).await;
+    let previous = caller.remote_rtp_addr;
+    assert!(
+        caller
+            .accept_answer_with_rtp_mode("invalid", Some(true))
+            .is_err()
+    );
+    assert!(
+        caller
+            .update_remote_sdp_with_rtp_mode("invalid", Some(true))
+            .is_err()
+    );
+    assert!(!caller.symmetric_rtp);
+    assert_eq!(caller.remote_rtp_addr, previous);
+    let answer =
+        make_sdp_with_mux(callee.local_rtp_addr.port(), false).replace("10.0.0.1", "127.0.0.1");
+    caller
+        .accept_answer_with_rtp_mode(&answer, Some(true))
+        .unwrap();
+    assert!(caller.symmetric_rtp);
+    assert!(!caller.outbound_rtp_is_ready());
+    let nat = SocketAddr::new(
+        callee.local_rtp_addr.ip(),
+        callee.local_rtp_addr.port() + 10,
+    );
+    assert!(caller.handle_rtp(&make_rtp_packet(42), nat).is_some());
+    assert_eq!(caller.remote_rtp_addr, Some(nat));
+
+    caller
+        .update_remote_sdp_with_rtp_mode(&answer, Some(false))
+        .unwrap();
+    assert!(!caller.symmetric_rtp);
+    assert!(caller.outbound_rtp_is_ready());
+    assert_eq!(caller.remote_ssrc, None);
+    assert!(caller.handle_rtp(&make_rtp_packet(42), nat).is_none());
+    caller
+        .update_remote_sdp_with_rtp_mode(&answer, Some(true))
+        .unwrap();
+    assert!(caller.symmetric_rtp);
+    assert!(!caller.outbound_rtp_is_ready());
+    assert!(caller.handle_rtp(&make_rtp_packet(42), nat).is_some());
+}

@@ -159,6 +159,20 @@ fingerprint it used when the endpoint was established.
 
 ## RTP Commands
 
+Plain RTP/SRTP commands accept `symmetric_rtp` to select the remote tuple policy.
+Creation defaults to `true`, retaining NAT latching and the first-inbound guard
+for private SDP destinations. `false` asserts that the remote SDP is authored by
+a trusted media server: sending starts immediately and both RTP and RTCP sources
+must match their exact SDP tuples, with no NAT latching. Require the
+`trusted_rtp_peer` capability from `server.info` before opting in. This parameter
+also works on the generic RTP aliases and is rejected when `false` selects WebRTC.
+
+On `endpoint.rtp.accept_answer` and `endpoint.rtp.reinvite` the flag is optional:
+omitting it preserves the endpoint's current policy; supplying it changes policy
+only after the new SDP is successfully accepted. Supply `true` when replacing a
+trusted peer with an ordinary phone or carrier. Direction resets do not change
+policy, and no mode fabricates inbound SSRC or RTCP state.
+
 ### endpoint.rtp.create_from_offer
 
 Create a plain RTP endpoint from a remote RTP/SRTP SDP offer.
@@ -178,6 +192,7 @@ Create a plain RTP endpoint from a remote RTP/SRTP SDP offer.
 |-------|------|---------|-------------|
 | `sdp` | string | required | Remote SDP offer |
 | `direction` | string | `"sendrecv"` | `"sendrecv"`, `"recvonly"`, `"sendonly"`, or `"inactive"` |
+| `symmetric_rtp` | bool | `true` | Use NAT tuple latching; `false` pins trusted SDP tuples and permits sending first |
 
 **Response:**
 ```json
@@ -207,6 +222,7 @@ Create a new plain RTP endpoint and generate an SDP offer.
 | `srtp` | bool | `false` | Require SRTP by offering `RTP/SAVP` with `a=crypto` |
 | `srtp_optional` | bool | `false` | Offer opportunistic SRTP (RFC 8643) using `RTP/AVP` with `a=crypto`; the answer may select SRTP or plain RTP. Mutually exclusive with `srtp` |
 | `codecs` | string[] | all | Preferred codec order |
+| `symmetric_rtp` | bool | `true` | Use NAT tuple latching; `false` pins trusted SDP tuples and permits sending first |
 
 **Response:**
 ```json
@@ -227,6 +243,9 @@ Accept a remote SDP answer for an endpoint created with `endpoint.rtp.create_off
   }
 }
 ```
+
+`symmetric_rtp` (optional bool) changes the tuple policy with the accepted
+answer; omit it to preserve the current policy.
 
 **Response:**
 ```json
@@ -252,6 +271,7 @@ Update an RTP endpoint from a re-INVITE SDP body without touching codec state. U
 |-------|------|---------|-------------|
 | `endpoint_id` | string | required | Endpoint to update |
 | `sdp` | string | required | Re-INVITE SDP body |
+| `symmetric_rtp` | bool | current mode | Change the tuple policy with the accepted SDP |
 
 **Response:**
 ```json
@@ -332,6 +352,9 @@ Change endpoint direction policy in the routing table.
 
 - Explicit directions (`sendrecv`, `sendonly`, `recvonly`, `inactive`) set a manual override.
 - `auto` clears the manual override.
+
+WebRTC sender identity on activation and resumption follows the
+[sender epoch invariant](../guide/architecture.md#sans-i-o-webrtc-str0m).
 
 **Direction convention (peer-perspective).** Endpoint direction is expressed from
 the *peer's* point of view — identical to the SDP `a=` attribute the peer

@@ -54,6 +54,131 @@ fn test_session_state() -> SessionState {
     }
 }
 
+fn webrtc_sender_ssrc(state: &mut SessionState, endpoint_id: EndpointId) -> u32 {
+    let Endpoint::WebRtc(endpoint) = state.endpoints.get_mut(&endpoint_id).unwrap() else {
+        panic!("expected WebRTC endpoint");
+    };
+    let mid = endpoint.audio_mid.unwrap();
+    let mut api = endpoint.rtc.direct_api();
+    *api.stream_tx_by_mid(mid, None).unwrap().ssrc()
+}
+
+async fn prepared_webrtc_sender() -> (SessionState, EndpointId, u32) {
+    let mut state = test_session_state();
+    let (packets, _packets_rx) = mpsc::channel(16);
+    let (endpoint_id, offer) = state
+        .handle_create_offer(
+            &packets,
+            EndpointDirection::SendRecv,
+            EndpointType::Webrtc,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let offered_ssrc = offer
+        .lines()
+        .find_map(|line| line.strip_prefix("a=ssrc:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::Inactive)
+        .unwrap();
+    let mut peer = str0m::RtcConfig::new()
+        .set_rtp_mode(true)
+        .build(Instant::now());
+    peer.add_local_candidate(
+        str0m::Candidate::host("127.0.0.1:41059".parse().unwrap(), "udp").unwrap(),
+    );
+    let answer = peer
+        .sdp_api()
+        .accept_offer(str0m::change::SdpOffer::from_sdp_string(&offer).unwrap())
+        .unwrap()
+        .to_sdp_string();
+    state
+        .handle_accept_answer(endpoint_id, &answer, Some(EndpointType::Webrtc), None)
+        .unwrap();
+    assert_eq!(webrtc_sender_ssrc(&mut state, endpoint_id), offered_ssrc);
+    (state, endpoint_id, offered_ssrc)
+}
+
+#[tokio::test]
+async fn prepared_webrtc_activation_preserves_negotiated_sender_ssrc() {
+    let (mut state, endpoint_id, offered_ssrc) = prepared_webrtc_sender().await;
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::SendRecv)
+        .unwrap();
+    assert_eq!(
+        webrtc_sender_ssrc(&mut state, endpoint_id),
+        offered_ssrc,
+        "initial activation must use the sender identity advertised to the receiver"
+    );
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::Inactive)
+        .unwrap();
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::Auto)
+        .unwrap();
+    assert_eq!(
+        webrtc_sender_ssrc(&mut state, endpoint_id),
+        offered_ssrc,
+        "repeated activation without an RTP write must preserve the current epoch"
+    );
+}
+
+#[tokio::test]
+async fn established_webrtc_resume_rotates_only_after_an_rtp_write_in_the_current_epoch() {
+    let (mut state, endpoint_id, offered_ssrc) = prepared_webrtc_sender().await;
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::SendRecv)
+        .unwrap();
+    let mut encoder = crate::media::codec::make_encoder(AudioCodec::Opus).unwrap();
+    let mut payload = Vec::new();
+    encoder.encode(&[0; 960], &mut payload).unwrap();
+    let Endpoint::WebRtc(endpoint) = state.endpoints.get_mut(&endpoint_id).unwrap() else {
+        panic!("expected WebRTC endpoint");
+    };
+    endpoint
+        .write_rtp(&RoutedRtpPacket {
+            source_endpoint_id: EndpointId::new_v4(),
+            payload_type: endpoint.negotiated_codec().unwrap().pt,
+            sequence_number: 42,
+            timestamp: 48_000,
+            ssrc: 123,
+            marker: true,
+            payload,
+        })
+        .unwrap();
+    assert_eq!(endpoint.stats.outbound_packets, 1);
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::Inactive)
+        .unwrap();
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::SendRecv)
+        .unwrap();
+    let resumed_ssrc = webrtc_sender_ssrc(&mut state, endpoint_id);
+    assert_ne!(
+        resumed_ssrc, offered_ssrc,
+        "an epoch with outbound audio must still rotate its SSRC on real resumption"
+    );
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::Inactive)
+        .unwrap();
+    state
+        .handle_update_direction(endpoint_id, EndpointDirectionUpdate::SendRecv)
+        .unwrap();
+    assert_eq!(
+        webrtc_sender_ssrc(&mut state, endpoint_id),
+        resumed_ssrc,
+        "a resumed epoch must remain stable until another RTP write"
+    );
+}
+
 #[test]
 fn webrtc_connected_event_uses_critical_channel_when_regular_queue_is_full() {
     let (event_tx, _event_rx) = mpsc::channel(1);
@@ -2173,6 +2298,7 @@ async fn codec_winner_answer_preserves_dynamic_payloads_and_directional_opus_con
         .handle_command(
             SessionCommand::CreateOffer {
                 reply,
+                symmetric_rtp: true,
                 direction: EndpointDirection::Inactive,
                 endpoint_type: EndpointType::Rtp,
                 srtp: false,
@@ -2221,6 +2347,7 @@ async fn codec_winner_answer_preserves_dynamic_payloads_and_directional_opus_con
         .handle_command(
             SessionCommand::CreateFromOffer {
                 reply,
+                symmetric_rtp: true,
                 sdp: caller_offer,
                 direction: EndpointDirection::SendRecv,
                 expected_type: Some(EndpointType::Rtp),

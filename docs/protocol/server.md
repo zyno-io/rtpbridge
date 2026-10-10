@@ -15,7 +15,8 @@ Get server-level metadata.
   "result": {
     "hostname": "rtpbridge-0",
     "version": "canary-26.706.2359",
-    "media_ip": ["203.0.113.5", "2001:db8::5"]
+    "media_ip": ["203.0.113.5", "2001:db8::5"],
+    "capabilities": ["source_codec_negotiation", "trusted_rtp_peer"]
   }
 }
 ```
@@ -26,3 +27,7 @@ report `canary-Y.Md.Hmm` from the commit timestamp in UTC.
 > **Wire-format note:** `media_ip` is an **array** of the configured media-plane
 > bind IPs (at most one IPv4 and one IPv6). It was a scalar string before
 > dual-stack support; single-stack instances return a one-element array.
+
+`trusted_rtp_peer` advertises support for `symmetric_rtp` on plain RTP creation,
+answer acceptance, and re-INVITE commands. Require this capability before using
+`symmetric_rtp: false`; older servers may ignore unknown parameters.

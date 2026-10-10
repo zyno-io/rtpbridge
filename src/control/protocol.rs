@@ -185,6 +185,8 @@ pub struct EndpointCodecParams {
 
 #[derive(Debug, Deserialize)]
 pub struct EndpointCreateFromOfferParams {
+    #[serde(default = "default_symmetric_rtp")]
+    pub symmetric_rtp: bool,
     pub codec: Option<String>,
     pub peer_endpoint_id: Option<EndpointId>,
     pub sdp: String,
@@ -201,6 +203,8 @@ pub struct EndpointCreateFromOfferResult {
 
 #[derive(Debug, Deserialize)]
 pub struct EndpointCreateOfferParams {
+    #[serde(default = "default_symmetric_rtp")]
+    pub symmetric_rtp: bool,
     pub codec_source: Option<CodecSource>,
     #[serde(default = "default_direction")]
     pub direction: EndpointDirection,
@@ -223,6 +227,8 @@ pub struct WebRtcCreateOfferParams {
 
 #[derive(Debug, Deserialize)]
 pub struct RtpCreateOfferParams {
+    #[serde(default = "default_symmetric_rtp")]
+    pub symmetric_rtp: bool,
     pub codec_source: Option<CodecSource>,
     #[serde(default = "default_direction")]
     pub direction: EndpointDirection,
@@ -245,6 +251,7 @@ pub struct EndpointCreateOfferResult {
 
 #[derive(Debug, Deserialize)]
 pub struct EndpointAcceptAnswerParams {
+    pub symmetric_rtp: Option<bool>,
     pub endpoint_id: EndpointId,
     pub sdp: String,
     /// Offer generation this answer is for (from a prior `ice_restart` result).
@@ -396,6 +403,7 @@ pub struct EndpointUpdateDirectionParams {
 
 #[derive(Debug, Deserialize)]
 pub struct EndpointUpdateRemoteSdpParams {
+    pub symmetric_rtp: Option<bool>,
     pub endpoint_id: EndpointId,
     pub sdp: String,
 }
@@ -757,6 +765,10 @@ impl EndpointDirectionUpdate {
     }
 }
 
+fn default_symmetric_rtp() -> bool {
+    true
+}
+
 fn default_direction() -> EndpointDirection {
     EndpointDirection::SendRecv
 }
@@ -1094,6 +1106,32 @@ mod tests {
         let json = r#"{"source":"test.wav"}"#;
         let params: EndpointCreateWithFileParams = serde_json::from_str(json).unwrap();
         assert!(!params.shared);
+    }
+
+    #[test]
+    fn trusted_rtp_creation_defaults_and_update_preservation() {
+        for flag in [None, Some(true), Some(false)] {
+            let mut offer = json!({ "type": "rtp" });
+            let mut inbound = json!({ "sdp": "v=0" });
+            let mut answer =
+                json!({ "endpoint_id": "00000000-0000-0000-0000-000000000001", "sdp": "v=0" });
+            if let Some(value) = flag {
+                offer["symmetric_rtp"] = json!(value);
+                inbound["symmetric_rtp"] = json!(value);
+                answer["symmetric_rtp"] = json!(value);
+            }
+            let generic: EndpointCreateOfferParams = serde_json::from_value(offer.clone()).unwrap();
+            let rtp: RtpCreateOfferParams = serde_json::from_value(offer).unwrap();
+            let from: EndpointCreateFromOfferParams = serde_json::from_value(inbound).unwrap();
+            let accepted: EndpointAcceptAnswerParams =
+                serde_json::from_value(answer.clone()).unwrap();
+            let reinvite: EndpointUpdateRemoteSdpParams = serde_json::from_value(answer).unwrap();
+            assert_eq!(generic.symmetric_rtp, flag.unwrap_or(true));
+            assert_eq!(rtp.symmetric_rtp, flag.unwrap_or(true));
+            assert_eq!(from.symmetric_rtp, flag.unwrap_or(true));
+            assert_eq!(accepted.symmetric_rtp, flag);
+            assert_eq!(reinvite.symmetric_rtp, flag);
+        }
     }
 
     #[test]

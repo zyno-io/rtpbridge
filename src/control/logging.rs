@@ -393,10 +393,17 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         "session.attach" => &["session_id"],
         "endpoint.create_from_offer"
         | "endpoint.webrtc.create_from_offer"
-        | "endpoint.rtp.create_from_offer" => &["sdp", "direction", "codec", "peer_endpoint_id"],
+        | "endpoint.rtp.create_from_offer" => &[
+            "sdp",
+            "direction",
+            "codec",
+            "peer_endpoint_id",
+            "symmetric_rtp",
+        ],
         "endpoint.create_offer" => &[
             "direction",
             "type",
+            "symmetric_rtp",
             "srtp",
             "srtp_optional",
             "codecs",
@@ -405,6 +412,7 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         "endpoint.webrtc.create_offer" => &["direction", "codec_source"],
         "endpoint.rtp.create_offer" => &[
             "direction",
+            "symmetric_rtp",
             "srtp",
             "srtp_optional",
             "codecs",
@@ -412,7 +420,9 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         ],
         "endpoint.accept_answer"
         | "endpoint.webrtc.accept_answer"
-        | "endpoint.rtp.accept_answer" => &["endpoint_id", "sdp", "offer_generation"],
+        | "endpoint.rtp.accept_answer" => {
+            &["endpoint_id", "sdp", "offer_generation", "symmetric_rtp"]
+        }
         "endpoint.accept_offer" | "endpoint.webrtc.accept_offer" => &["endpoint_id", "sdp"],
         "endpoint.remove"
         | "endpoint.ice_restart"
@@ -443,7 +453,9 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         "endpoint.create_tone" => &["tone", "frequency", "duration_ms"],
         "endpoint.create_websocket" => &["direction", "sample_rate", "flush_ms"],
         "endpoint.update_direction" => &["endpoint_id", "direction"],
-        "endpoint.update_remote_sdp" | "endpoint.rtp.reinvite" => &["endpoint_id", "sdp"],
+        "endpoint.update_remote_sdp" | "endpoint.rtp.reinvite" => {
+            &["endpoint_id", "sdp", "symmetric_rtp"]
+        }
         "stats.subscribe" => &["interval_ms", "include_diagnostics"],
         "stats.snapshot" => &["include_diagnostics"],
         "endpoint.transfer" => &["endpoint_id", "target_session_id"],

@@ -43,6 +43,15 @@ The session task may batch-drain its packet channel, but each WebRTC datagram is
 followed by an endpoint-local output drain before the next WebRTC datagram can
 be handled.
 
+A WebRTC sender epoch retains its current SSRC while no outbound RTP has been
+written. Initial activation of a prepared endpoint preserves the SSRC advertised
+in SDP so the receiver can bind its initial media stream. Repeated activation
+before another RTP write also preserves the current epoch. Once the current
+epoch has an outbound RTP write, resuming transmission rotates the SSRC and
+resets the outbound sequence/timestamp timeline so the receiver can anchor the
+resumed audio. This boundary is an RTP write, not proof that a packet reached
+the socket.
+
 ### Per-Endpoint Sockets
 
 Each socket-backed endpoint binds its own UDP socket(s) rather than sharing a mux. Session-created WebRTC endpoints bind one socket per configured media address family, with ICE multiplexing RTP/RTCP and DTLS/SRTP on that port. Both offer and answer creation use the inclusive `rtp_port_range` by default; optional `webrtc_port_range` overrides it for WebRTC only. `MediaBindings` carries the effective range for managers created directly or from configuration. Allocation starts at a random port, scans each port at most once, and skips addresses already in use. Exhaustion or another bind error fails endpoint creation; it never falls back outside the effective range. ICE host candidates advertise the actual bound socket addresses. A failed dual-stack allocation drops any sockets already bound for that endpoint.
@@ -56,6 +65,22 @@ Plain RTP and SDES-SRTP endpoints use symmetric RTP with first-packet tuple latc
 Outbound RTP can start before the peer sends its first packet when the negotiated SDP destination is a public unicast address. This lets receive-first carrier gateways hear the caller without waiting for return media. Private and special-use SDP destinations still require a validated inbound RTP packet to establish their actual tuple before any media is sent; this avoids transmitting to an unverified pre-NAT address. Accepted SDP renegotiation clears the remote SSRC and applies the same destination check again. Sending first neither invents a remote SSRC nor locks the receive tuple, and inbound source validation remains unchanged.
 
 Separate RTCP latches its own source and port, allowing NAT mappings that do not preserve RTP-plus-one. If `rtcp-mux` is negotiated, RTP and RTCP instead share the one pinned tuple.
+
+Controllers may opt a plain RTP/SRTP endpoint into trusted-peer mode with
+`symmetric_rtp: false` when both peers' SDP is authored by managed media servers.
+This mode sends to the SDP tuple immediately, including private addresses, and
+accepts RTP and RTCP only from their exact negotiated tuples. It never learns a
+different NAT tuple, even after direction resets. SRTP authentication and packet
+validation still apply; the remote SSRC and RTCP receive state are learned only
+from real inbound packets.
+
+Creation defaults to symmetric RTP. Accepted answer and re-INVITE commands can
+change the mode together with new validated SDP; omitting the flag preserves the
+current mode. Invalid SDP leaves the mode unchanged. A controller must explicitly
+restore `symmetric_rtp: true` when a previously trusted endpoint changes to an
+ordinary phone or carrier peer. This is a controller trust assertion, not a
+property inferred from an SDP address. `server.info` advertises `trusted_rtp_peer`
+so controllers can require support before sending the opt-in flag.
 
 ### One Task Per Session
 

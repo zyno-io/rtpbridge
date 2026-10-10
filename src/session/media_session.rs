@@ -92,12 +92,14 @@ pub enum SessionCommand {
         sdp: String,
         direction: EndpointDirection,
         expected_type: Option<EndpointType>,
+        symmetric_rtp: bool,
     },
     CreateOffer {
         reply: oneshot::Sender<anyhow::Result<EndpointCreateOfferResult>>,
         codec_source: Option<CodecSource>,
         direction: EndpointDirection,
         endpoint_type: EndpointType,
+        symmetric_rtp: bool,
         srtp: bool,
         srtp_optional: bool,
         codecs: Option<Vec<String>>,
@@ -116,6 +118,7 @@ pub enum SessionCommand {
         /// the session rejects the answer unless it matches the endpoint's
         /// current `offer_generation`.
         expected_generation: Option<u64>,
+        symmetric_rtp: Option<bool>,
     },
     AcceptOffer {
         reply: oneshot::Sender<anyhow::Result<String>>,
@@ -232,6 +235,7 @@ pub enum SessionCommand {
         reply: oneshot::Sender<anyhow::Result<String>>,
         endpoint_id: EndpointId,
         sdp: String,
+        symmetric_rtp: Option<bool>,
     },
     StatsSubscribe {
         reply: oneshot::Sender<anyhow::Result<()>>,
@@ -466,6 +470,7 @@ impl SessionState {
                 expected_type,
                 codec,
                 peer_endpoint_id,
+                symmetric_rtp,
             } => {
                 let selected = self.answer_codec(&sdp, codec.as_deref(), peer_endpoint_id);
                 let result = match selected {
@@ -477,6 +482,7 @@ impl SessionState {
                                 direction,
                                 expected_type,
                                 selected.as_deref(),
+                                symmetric_rtp,
                             )
                             .await;
                         created.map(|(endpoint_id, mut sdp_answer)| {
@@ -524,6 +530,7 @@ impl SessionState {
                 reply,
                 direction,
                 endpoint_type,
+                symmetric_rtp,
                 srtp,
                 srtp_optional,
                 codecs,
@@ -549,6 +556,7 @@ impl SessionState {
                                 srtp_optional,
                                 selected,
                                 profile,
+                                symmetric_rtp,
                             )
                             .await;
                         created.map(|(endpoint_id, sdp_offer)| EndpointCreateOfferResult {
@@ -576,13 +584,15 @@ impl SessionState {
                 sdp,
                 expected_type,
                 expected_generation,
+                symmetric_rtp,
             } => {
                 let _ = reply.send(
-                    self.handle_accept_answer(
+                    self.handle_accept_answer_with_rtp_mode(
                         endpoint_id,
                         &sdp,
                         expected_type,
                         expected_generation,
+                        symmetric_rtp,
                     )
                     .map(|()| self.negotiated_codec(endpoint_id).ok()),
                 );
@@ -874,8 +884,13 @@ impl SessionState {
                 reply,
                 endpoint_id,
                 sdp,
+                symmetric_rtp,
             } => {
-                let _ = reply.send(self.handle_update_remote_sdp(endpoint_id, &sdp));
+                let _ = reply.send(self.handle_update_remote_sdp_with_rtp_mode(
+                    endpoint_id,
+                    &sdp,
+                    symmetric_rtp,
+                ));
             }
             SessionCommand::StatsSubscribe {
                 reply,
@@ -1204,8 +1219,15 @@ impl SessionState {
         direction: EndpointDirection,
         expected_type: Option<EndpointType>,
     ) -> anyhow::Result<(EndpointId, String)> {
-        self.handle_create_from_offer_with_codec(packet_tx, sdp_str, direction, expected_type, None)
-            .await
+        self.handle_create_from_offer_with_codec(
+            packet_tx,
+            sdp_str,
+            direction,
+            expected_type,
+            None,
+            true,
+        )
+        .await
     }
 
     async fn handle_create_from_offer_with_codec(
@@ -1215,6 +1237,7 @@ impl SessionState {
         direction: EndpointDirection,
         expected_type: Option<EndpointType>,
         codec: Option<&str>,
+        symmetric_rtp: bool,
     ) -> anyhow::Result<(EndpointId, String)> {
         if self.max_endpoints > 0
             && self.endpoints.len() + self.reserved_transfers.len() >= self.max_endpoints
@@ -1223,6 +1246,9 @@ impl SessionState {
         }
         let id = EndpointId::new_v4();
         let parsed = sdp::parse_sdp(sdp_str);
+        if parsed.is_webrtc && !symmetric_rtp {
+            anyhow::bail!("symmetric_rtp false requires a plain RTP endpoint");
+        }
 
         if let Some(expected) = expected_type {
             let is_match = matches!(
@@ -1274,7 +1300,7 @@ impl SessionState {
             let bind_ip = binding.ip;
             let pool = Arc::clone(&binding.pool);
             let pair = pool.allocate_pair().await?;
-            let (mut ep, answer) = RtpEndpoint::from_offer_with_codec(
+            let (mut ep, answer) = RtpEndpoint::from_offer_with_codec_and_rtp_mode(
                 id,
                 direction,
                 sdp_str,
@@ -1282,6 +1308,7 @@ impl SessionState {
                 bind_ip,
                 packet_tx.clone(),
                 codec,
+                symmetric_rtp,
             )?;
             ep.source_networks = Arc::clone(&self.media_bindings.source_networks);
             let te = ep.telephone_event_pt;
@@ -1329,6 +1356,7 @@ impl SessionState {
             srtp_optional,
             codecs,
             None,
+            true,
         )
         .await
     }
@@ -1343,6 +1371,7 @@ impl SessionState {
         srtp_optional: bool,
         codecs: Option<Vec<String>>,
         profile: Option<sdp::OpusProfile>,
+        symmetric_rtp: bool,
     ) -> anyhow::Result<(EndpointId, String)> {
         if self.max_endpoints > 0
             && self.endpoints.len() + self.reserved_transfers.len() >= self.max_endpoints
@@ -1351,6 +1380,9 @@ impl SessionState {
         }
         let id = EndpointId::new_v4();
 
+        if endpoint_type == EndpointType::Webrtc && !symmetric_rtp {
+            anyhow::bail!("symmetric_rtp false requires a plain RTP endpoint");
+        }
         let (offer, te_pt) = match endpoint_type {
             EndpointType::Webrtc => {
                 // WebRTC offers a host candidate per bound family; ICE nominates one.
@@ -1409,7 +1441,7 @@ impl SessionState {
                 } else {
                     RtpMediaSecurity::PlainRtp
                 };
-                let (mut ep, offer) = RtpEndpoint::create_offer(
+                let (mut ep, offer) = RtpEndpoint::create_offer_with_rtp_mode(
                     id,
                     direction,
                     pair,
@@ -1417,6 +1449,7 @@ impl SessionState {
                     &offer_codecs,
                     media_security,
                     packet_tx.clone(),
+                    symmetric_rtp,
                 )?;
                 ep.source_networks = Arc::clone(&self.media_bindings.source_networks);
                 let te = ep.telephone_event_pt;
@@ -1548,12 +1581,30 @@ impl SessionState {
 
     // ── Endpoint modification ───────────────────────────────────────
 
+    #[cfg(test)]
     fn handle_accept_answer(
         &mut self,
         endpoint_id: EndpointId,
         sdp: &str,
         expected_type: Option<EndpointType>,
         expected_generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.handle_accept_answer_with_rtp_mode(
+            endpoint_id,
+            sdp,
+            expected_type,
+            expected_generation,
+            None,
+        )
+    }
+
+    fn handle_accept_answer_with_rtp_mode(
+        &mut self,
+        endpoint_id: EndpointId,
+        sdp: &str,
+        expected_type: Option<EndpointType>,
+        expected_generation: Option<u64>,
+        symmetric_rtp: Option<bool>,
     ) -> anyhow::Result<()> {
         let endpoint_type = self
             .endpoints
@@ -1572,6 +1623,9 @@ impl SessionState {
         let mut state_change = None;
         let result = match self.endpoints.get_mut(&endpoint_id) {
             Some(ep) => {
+                if matches!(ep, Endpoint::WebRtc(_)) && symmetric_rtp == Some(false) {
+                    anyhow::bail!("symmetric_rtp false requires a plain RTP endpoint");
+                }
                 let old_state = ep.state();
                 // Reject a stale WebRTC ICE-restart answer before touching the
                 // endpoint: the offer it answers must still be the endpoint's
@@ -1598,12 +1652,17 @@ impl SessionState {
                 }
                 let r = match (expected_type, &mut *ep) {
                     (Some(EndpointType::Webrtc), Endpoint::WebRtc(wep)) => wep.accept_answer(sdp),
-                    (Some(EndpointType::Rtp), Endpoint::Rtp(rep)) => rep.accept_answer(sdp),
+                    (Some(EndpointType::Rtp), Endpoint::Rtp(rep)) => {
+                        rep.accept_answer_with_rtp_mode(sdp, symmetric_rtp)
+                    }
                     (Some(EndpointType::Webrtc), _) => {
                         Err(anyhow::anyhow!("Not a WebRTC endpoint"))
                     }
                     (Some(EndpointType::Rtp), _) => {
                         Err(anyhow::anyhow!("Not a plain RTP endpoint"))
+                    }
+                    (None, Endpoint::Rtp(rep)) => {
+                        rep.accept_answer_with_rtp_mode(sdp, symmetric_rtp)
                     }
                     (None, ep) => ep.accept_answer(sdp),
                 };
@@ -2634,10 +2693,20 @@ impl SessionState {
         Ok(())
     }
 
+    #[cfg(test)]
     fn handle_update_remote_sdp(
         &mut self,
         endpoint_id: EndpointId,
         sdp: &str,
+    ) -> anyhow::Result<String> {
+        self.handle_update_remote_sdp_with_rtp_mode(endpoint_id, sdp, None)
+    }
+
+    fn handle_update_remote_sdp_with_rtp_mode(
+        &mut self,
+        endpoint_id: EndpointId,
+        sdp: &str,
+        symmetric_rtp: Option<bool>,
     ) -> anyhow::Result<String> {
         // Snapshot direction before applying the SDP so we can detect a
         // non-sending → sending transition (i.e. a SIP-style unhold via
@@ -2646,6 +2715,7 @@ impl SessionState {
         let prev_dir = self.endpoints.get(&endpoint_id).map(|e| e.direction());
 
         let result = match self.endpoints.get_mut(&endpoint_id) {
+            Some(Endpoint::Rtp(ep)) => ep.update_remote_sdp_with_rtp_mode(sdp, symmetric_rtp),
             Some(ep) => ep.update_remote_sdp(sdp),
             None => Err(anyhow::anyhow!("Endpoint not found")),
         };

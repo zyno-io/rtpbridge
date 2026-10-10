@@ -514,6 +514,11 @@ impl WebRtcEndpoint {
     /// the SSRC) so the receiver ties the new SSRC back to the same logical
     /// source.
     pub fn bump_outbound_ssrc(&mut self) -> anyhow::Result<()> {
+        // No RTP write in this epoch means there is no paused timeline to
+        // re-anchor. Preserve its identity, including the initial SDP SSRC.
+        if self.last_outbound_ts.is_none() {
+            return Ok(());
+        }
         let mid = self
             .audio_mid
             .ok_or_else(|| anyhow::anyhow!("no audio mid negotiated"))?;

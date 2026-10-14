@@ -283,6 +283,10 @@ fn burst_recovery_preserves_stereo_alignment_and_metadata() {
     write_packet(&mut writer, 1, ORIGIN_MS + 120, &recovered);
     let reference = RtpHeader::build(0, 2, 8960, 1, false, &[0xa0; 160]);
     write_packet(&mut writer, 2, ORIGIN_MS + 120, &reference);
+    // An endpoint with only undecodable media, arriving after the audio origin,
+    // must not render its leading silence or extend the WAV duration.
+    let malformed = RtpHeader::build(111, 3, 9600, 1, false, &[0xff]);
+    write_packet(&mut writer, 0, ORIGIN_MS + 200, &malformed);
     drop(writer);
 
     for rate in [8000, 16000, 48000] {

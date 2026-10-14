@@ -55,7 +55,7 @@ struct Args {
 
 #[derive(Serialize)]
 struct RenderMetadata {
-    /// Epoch of sample zero: the earliest decodable RTP packet, matching decode_channel's origin.
+    /// Epoch of sample zero: the earliest nonempty RTP capture for a supported audio codec.
     audio_origin_epoch_ms: u128,
     /// Duration of the rendered WAV timeline before any later transcoding.
     decoded_duration_ms: u128,
@@ -446,8 +446,8 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Decode one channel's packets into PCM at `out_rate`, prefixed with leading
-/// silence so its first sample lands at `(first_capture - origin)`.
+/// Decode one channel into PCM at `out_rate`, placing epochs and clock recovery
+/// on a common capture-time origin and filling gaps with silence.
 fn decode_channel_to(
     ch: &mut Channel,
     out_rate: u32,
@@ -465,16 +465,10 @@ fn decode_channel_to(
     // Degenerate (all-zero) sequence numbers — e.g.
     // bridge/websocket sources whose timeline is synthesized downstream — keep
     // arrival order.
-    let first_capture = ch.first_capture.unwrap_or(origin);
-    let lead = first_capture.saturating_sub(origin);
-    let lead_samples = (lead.as_secs_f64() * out_rate as f64).round() as usize;
-    anyhow::ensure!(
-        lead_samples as u64 <= maximum,
-        "capture duration exceeds one hour"
-    );
     let mut destination = std::io::BufWriter::new(destination);
-    write_silence(&mut destination, lead_samples as u64)?;
-    let mut written = lead_samples as u64;
+    // Write leading silence only when audio is decoded. A channel containing
+    // only malformed packets must not become a silent rendered endpoint.
+    let mut written = 0;
 
     let mut epoch_start = 0;
     while epoch_start < ch.packets.len() {
@@ -483,20 +477,20 @@ fn decode_channel_to(
         let epoch_packets = &ch.packets[epoch_start..epoch_end];
         let mut idx: Vec<usize> = (0..epoch_packets.len()).collect();
         idx.sort_by_key(|&i| keys[i]);
-        let first_epoch_capture = epoch_packets
-            .iter()
-            .map(|packet| packet.capture)
-            .min()
-            .unwrap_or(first_capture);
-        let first_ts = idx
-            .first()
-            .map(|&index| epoch_packets[index].ts)
-            .unwrap_or(0);
-        let capture_clock = epoch_packets.iter().all(|packet| packet.ts == first_ts);
         let degenerate_sequence = epoch_packets.iter().all(|packet| packet.seq == 0);
         if !degenerate_sequence {
             idx.dedup_by_key(|index| keys[*index]);
         }
+        let first_epoch_capture = idx
+            .iter()
+            .map(|&index| epoch_packets[index].capture)
+            .min()
+            .unwrap();
+        let first_ts = idx
+            .first()
+            .map(|&index| epoch_packets[index].ts)
+            .unwrap_or(0);
+        let capture_clock = idx.iter().all(|&index| epoch_packets[index].ts == first_ts);
         let mut anchor_ts = first_ts;
         let mut anchor_sample = (first_epoch_capture.saturating_sub(origin).as_secs_f64()
             * out_rate as f64)
@@ -528,7 +522,7 @@ fn decode_channel_to(
             if payload.is_empty() {
                 continue;
             }
-            if dec.decode(&payload, &mut pcm).is_err() {
+            if dec.decode(&payload, &mut pcm).is_err() || pcm.is_empty() {
                 continue;
             }
             anyhow::ensure!(
@@ -536,6 +530,9 @@ fn decode_channel_to(
                 "decoded packet exceeds 120 ms"
             );
             resampler.as_mut().unwrap().process(&pcm, &mut out);
+            if out.is_empty() {
+                continue;
+            }
 
             // Sequence reordering can make the first logical packet a late
             // arrival. Keep the epoch's earliest capture anchor in that case.
@@ -1131,6 +1128,18 @@ mod tests {
     }
 
     #[test]
+    fn discarded_duplicate_timestamp_does_not_change_capture_pacing() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(1, 20, 8320, 0x20),
+            audio_packet(2, 500, 8000, 0xa0),
+        ]);
+        assert_eq!(output.len(), 4160);
+        assert!(output[160..4000].iter().all(|&sample| sample == 0));
+        assert!(output[4000..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
     fn zero_sequences_with_advancing_timestamps_keep_each_packet() {
         let output = render_packets(vec![
             audio_packet(0, 0, 8000, 0x20),
@@ -1170,6 +1179,38 @@ mod tests {
         assert_eq!(output.len(), 480);
         assert!(output[..320].iter().all(|&sample| sample < -1000));
         assert!(output[320..].iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn packet_decoding_to_no_samples_does_not_truncate_previous_audio() {
+        let mut first = audio_packet(100, 0, 8000, 0x20);
+        first.payload.resize(960, 0x20);
+        let mut empty_pcm = audio_packet(1, 20, 0, 0);
+        empty_pcm.ssrc = 2;
+        empty_pcm.codec = AudioCodec::L16 { sample_rate: 8000 };
+        empty_pcm.payload = vec![0xff];
+        let output = render_packets(vec![first, empty_pcm]);
+        assert_eq!(output.len(), 960);
+        assert!(output.iter().all(|&sample| sample < -1000));
+    }
+
+    #[test]
+    fn channel_with_no_decoded_samples_does_not_render_leading_silence() {
+        let mut packet = audio_packet(1, 100, 0, 0);
+        packet.codec = AudioCodec::L16 { sample_rate: 8000 };
+        packet.payload = vec![0xff];
+        assert!(render_packets(vec![packet]).is_empty());
+    }
+
+    #[test]
+    fn packet_with_no_resampled_output_does_not_extend_timeline() {
+        let mut first = audio_packet(1, 0, 0, 0);
+        first.codec = AudioCodec::L16 { sample_rate: 48000 };
+        first.payload = (-2000i16).to_le_bytes().to_vec();
+        let mut next = audio_packet(2, 500, 0, 0);
+        next.codec = first.codec;
+        next.payload = first.payload.clone();
+        assert_eq!(render_packets(vec![first, next]), vec![-2000]);
     }
 
     #[test]

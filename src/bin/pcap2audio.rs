@@ -492,9 +492,8 @@ fn decode_channel_to(
             .first()
             .map(|&index| epoch_packets[index].ts)
             .unwrap_or(0);
-        let capture_clock = epoch_packets.iter().all(|packet| packet.ts == 0);
-        let degenerate_sequence =
-            capture_clock && epoch_packets.iter().all(|packet| packet.seq == 0);
+        let capture_clock = epoch_packets.iter().all(|packet| packet.ts == first_ts);
+        let degenerate_sequence = epoch_packets.iter().all(|packet| packet.seq == 0);
         if !degenerate_sequence {
             idx.dedup_by_key(|index| keys[*index]);
         }
@@ -507,6 +506,7 @@ fn decode_channel_to(
         let mut resampler: Option<Resampler> = None;
         let mut pcm = Vec::new();
         let mut out = Vec::new();
+        let mut epoch_anchored = false;
 
         for (position, &index) in idx.iter().enumerate() {
             let p = &epoch_packets[index];
@@ -566,14 +566,15 @@ fn decode_channel_to(
                         )
                     })
             });
-            let reanchor = !capture_clock
-                && (position == 0
-                    || marked_restart
-                    || rtp_target.is_none()
-                    || rtp_target.is_some_and(|target| {
-                        target.abs_diff(capture_target) > out_rate as u64 * 2
-                    })
-                    || sustained_drift);
+            // Skipped malformed packets must not consume the epoch's recovery.
+            let reanchor = !epoch_anchored
+                || (!capture_clock
+                    && (marked_restart
+                        || rtp_target.is_none()
+                        || rtp_target.is_some_and(|target| {
+                            target.abs_diff(capture_target) > out_rate as u64 * 2
+                        })
+                        || sustained_drift));
             let target = if capture_clock || reanchor {
                 anchor_ts = p.ts;
                 anchor_sample = capture_target;
@@ -601,6 +602,7 @@ fn decode_channel_to(
                 destination.write_all(&sample.to_le_bytes())?;
             }
             written = end;
+            epoch_anchored = true;
         }
         epoch_start = epoch_end;
     }
@@ -1115,6 +1117,59 @@ mod tests {
         assert!(output[..160].iter().all(|&sample| sample == 0));
         assert!(output[160..320].iter().all(|&sample| sample < -1000));
         assert!(output[320..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn constant_nonzero_timestamps_keep_capture_gaps() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(2, 500, 8000, 0xa0),
+        ]);
+        assert_eq!(output.len(), 4160);
+        assert!(output[160..4000].iter().all(|&sample| sample == 0));
+        assert!(output[4000..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn zero_sequences_with_advancing_timestamps_keep_each_packet() {
+        let output = render_packets(vec![
+            audio_packet(0, 0, 8000, 0x20),
+            audio_packet(0, 20, 8160, 0xa0),
+            audio_packet(0, 40, 8320, 0x20),
+        ]);
+        assert_eq!(output.len(), 480);
+        assert!(output[160..320].iter().all(|&sample| sample > 1000));
+        assert!(output[320..].iter().all(|&sample| sample < -1000));
+    }
+
+    #[test]
+    fn zero_timestamp_restart_replaces_abandoned_tail() {
+        let mut first = audio_packet(100, 0, 8000, 0x20);
+        first.payload.resize(960, 0x20); // One valid 120 ms packet.
+        let mut restarted = audio_packet(1, 20, 0, 0xa0);
+        restarted.ssrc = 2;
+        let output = render_packets(vec![first, restarted]);
+        assert_eq!(output.len(), 320);
+        assert!(output[..160].iter().all(|&sample| sample < -1000));
+        assert!(output[160..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn restart_after_malformed_first_packet_replaces_abandoned_tail() {
+        let mut first = audio_packet(100, 0, 8000, 0x20);
+        first.payload.resize(960, 0x20);
+        let mut malformed = audio_packet(1, 20, 0, 0);
+        malformed.ssrc = 2;
+        malformed.codec = AudioCodec::Opus;
+        malformed.payload = vec![0xff];
+        let mut resumed = audio_packet(2, 40, 960, 0);
+        resumed.ssrc = 2;
+        resumed.codec = AudioCodec::Opus;
+        resumed.payload = vec![0xf8, 0xff, 0xfe]; // One valid 20 ms Opus silence frame.
+        let output = render_packets(vec![first, malformed, resumed]);
+        assert_eq!(output.len(), 480);
+        assert!(output[..320].iter().all(|&sample| sample < -1000));
+        assert!(output[320..].iter().all(|&sample| sample == 0));
     }
 
     #[test]

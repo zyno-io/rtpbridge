@@ -115,7 +115,8 @@ pcap2audio <input.pcap> -o <out.wav> [--mode multichannel|stereo] [--rate 48000]
 - Demuxes by the frame `(src,dst)` pair (bound to an endpoint by descriptors),
   treats each repeated descriptor as a new RTP epoch (including concatenated recording
   segments), reorders each epoch by RTP sequence (wrap-safe) before decoding (stateful
-  Opus/G.722), fills timestamp gaps with silence, and aligns channels on the PCAP
+  Opus/G.722), discards duplicate and empty audio packets, strips RTP padding,
+  fills timestamp gaps with silence, and aligns channels on the PCAP
   earliest decodable RTP capture-time origin. `--metadata` writes that exact sample-zero epoch
   and rendered WAV duration for downstream timeline alignment. Convert to Opus/MP3/etc. with external tooling (e.g. ffmpeg).
 
@@ -125,7 +126,16 @@ Bridge and WebSocket sources are captured at arrival, *before* their RTP timelin
 is synthesized downstream (their recorded RTP timestamps are `0`). For those
 channels the decoder paces by **PCAP capture wall-clock** instead of RTP
 timestamps, so real inter-packet gaps are preserved. Real RTP/WebRTC sources use
-their (accurate) RTP timestamps for intra-stream timing as usual.
+RTP timestamps within a talkspurt. A marked talkspurt reanchors to capture time
+when the clocks disagree by more than one 20 ms frame. Three consecutive packets
+disagreeing by more than 100 ms in the same direction also reanchor an unmarked
+stream. An isolated unmarked late arrival retains its RTP placement unless clock
+disagreement exceeds two seconds; that larger discrepancy reanchors immediately
+to bound malformed clock jumps. Sequence reordering retains the epoch's earliest
+capture anchor even when its first logical packet arrives late. Recovery can
+replace previously rendered overlap instead of appending it and carrying that
+delay into later speech. Empty Opus payloads never request packet-loss concealment
+during recording conversion.
 
 | Field | Description |
 |-------|-------------|

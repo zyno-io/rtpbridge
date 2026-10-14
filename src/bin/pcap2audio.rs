@@ -71,6 +71,7 @@ struct RtpPacket {
     ssrc: u32,
     seq: u16,
     ts: u32,
+    marker: bool,
     /// PCAP capture (wall-clock) time — the timeline anchor, and the only timing
     /// signal for sources whose RTP timestamps are synthesized downstream
     /// (bridge/websocket, recorded pre-SynthClock with ts=0).
@@ -79,6 +80,15 @@ struct RtpPacket {
     payload: Vec<u8>, // populated only by small in-memory unit fixtures
     offset: u64,
     length: usize,
+}
+
+struct ParsedRtp<'a> {
+    pt: u8,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    marker: bool,
+    body: &'a [u8],
 }
 
 /// Accumulated state for one endpoint's stream.
@@ -263,11 +273,19 @@ fn run() -> anyhow::Result<()> {
                 let (Some(codec), Some(want_pt)) = (ch.codec, ch.pt) else {
                     continue;
                 };
-                let Some((pt, seq, ts, ssrc, body)) = parse_rtp(payload) else {
+                let Some(ParsedRtp {
+                    pt,
+                    seq,
+                    ts,
+                    ssrc,
+                    marker,
+                    body,
+                }) = parse_rtp(payload)
+                else {
                     continue;
                 };
                 // Skip anything that isn't the declared audio PT (telephone-event, CN).
-                if pt != want_pt {
+                if pt != want_pt || body.is_empty() {
                     continue;
                 }
                 if ch.first_capture.is_none() {
@@ -286,6 +304,7 @@ fn run() -> anyhow::Result<()> {
                     ssrc,
                     seq,
                     ts,
+                    marker,
                     capture: pkt.timestamp,
                     codec,
                     payload: Vec::new(),
@@ -327,6 +346,9 @@ fn run() -> anyhow::Result<()> {
             &mut spool,
             (MAX_TEMP_BYTES - temporary_bytes) / 2,
         )?;
+        // Recovery can overwrite an earlier longer timeline. Drop its abandoned
+        // tail so the physical spool size matches temporary-storage accounting.
+        spool.set_len(samples * 2)?;
         temporary_bytes = temporary_bytes
             .checked_add(samples * 2)
             .ok_or_else(|| anyhow::anyhow!("temporary size overflow"))?;
@@ -431,7 +453,7 @@ fn decode_channel_to(
     out_rate: u32,
     origin: Duration,
     encoded: &mut std::fs::File,
-    destination: &mut impl Write,
+    destination: &mut (impl Write + Seek),
     max_samples: u64,
 ) -> anyhow::Result<u64> {
     let maximum = (out_rate as u64 * MAX_DURATION_SECS).min(max_samples);
@@ -470,13 +492,23 @@ fn decode_channel_to(
             .first()
             .map(|&index| epoch_packets[index].ts)
             .unwrap_or(0);
+        let capture_clock = epoch_packets.iter().all(|packet| packet.ts == 0);
+        let degenerate_sequence =
+            capture_clock && epoch_packets.iter().all(|packet| packet.seq == 0);
+        if !degenerate_sequence {
+            idx.dedup_by_key(|index| keys[*index]);
+        }
+        let mut anchor_ts = first_ts;
+        let mut anchor_sample = (first_epoch_capture.saturating_sub(origin).as_secs_f64()
+            * out_rate as f64)
+            .round() as u64;
         let mut cur_codec: Option<AudioCodec> = None;
         let mut decoder: Option<Box<dyn rtpbridge::media::codec::AudioDecoder>> = None;
         let mut resampler: Option<Resampler> = None;
         let mut pcm = Vec::new();
         let mut out = Vec::new();
 
-        for index in idx {
+        for (position, &index) in idx.iter().enumerate() {
             let p = &epoch_packets[index];
             // (Re)build the decoder/resampler when the codec changes.
             if cur_codec != Some(p.codec) {
@@ -491,6 +523,11 @@ fn decode_channel_to(
                 payload.resize(p.length, 0);
                 encoded.read_exact(&mut payload)?;
             }
+            // Empty Opus input requests PLC for the entire decoder buffer (120 ms).
+            // A captured empty/padding packet is not missing audio to synthesize.
+            if payload.is_empty() {
+                continue;
+            }
             if dec.decode(&payload, &mut pcm).is_err() {
                 continue;
             }
@@ -500,34 +537,66 @@ fn decode_channel_to(
             );
             resampler.as_mut().unwrap().process(&pcm, &mut out);
 
-            // Position within an independently decoded epoch by RTP timestamp at the codec's RTP clock (8 kHz for G.722, not
-            // its 16 kHz audio rate). When the RTP timestamp doesn't advance — sources
-            // recorded before their timeline is stamped (bridge/websocket), or a
-            // duplicate — fall back to PCAP capture wall-clock so real inter-packet gaps
-            // are preserved rather than collapsed. Never goes backwards.
-            let rel_ticks = p.ts.wrapping_sub(first_ts);
-            let capture_target =
-                (p.capture.saturating_sub(origin).as_secs_f64() * out_rate as f64).round() as usize;
-            let rtp_target = if rel_ticks != 0 && rel_ticks <= 0x8000_0000 {
-                ((rel_ticks as u64 * out_rate as u64) / p.codec.rtp_clock_rate() as u64) as usize
-                    + (first_epoch_capture.saturating_sub(origin).as_secs_f64() * out_rate as f64)
-                        .round() as usize
+            // Sequence reordering can make the first logical packet a late
+            // arrival. Keep the epoch's earliest capture anchor in that case.
+            let capture_target = if position == 0 {
+                anchor_sample
             } else {
-                capture_target
+                capture_sample(p, origin, out_rate)
             };
-            // A restarted/foreign RTP epoch must never create an enormous sparse output. Capture time
-            // is authoritative between recording segments; reject timestamp placement that disagrees by >2s.
-            let target = if rtp_target.abs_diff(capture_target) > (out_rate as usize * 2) {
+            let rtp_target = timestamp_sample(p, anchor_ts, anchor_sample, out_rate);
+            let drift_limit = out_rate as u64 / 10;
+            let marked_restart = p.marker
+                && rtp_target
+                    .is_none_or(|target| target.abs_diff(capture_target) > out_rate as u64 / 50);
+            // Require three consecutive disagreements in the same direction before
+            // treating unmarked drift as a clock change. One late/reordered arrival
+            // must not move a correctly paced stream onto the arrival clock.
+            let sustained_drift = rtp_target.is_some_and(|target| {
+                target.abs_diff(capture_target) > drift_limit
+                    && idx[position..].iter().take(3).count() == 3
+                    && idx[position..].iter().take(3).all(|&next| {
+                        let packet = &epoch_packets[next];
+                        let capture = capture_sample(packet, origin, out_rate);
+                        timestamp_sample(packet, anchor_ts, anchor_sample, out_rate).is_some_and(
+                            |predicted| {
+                                predicted.abs_diff(capture) > drift_limit
+                                    && (predicted > capture) == (target > capture_target)
+                            },
+                        )
+                    })
+            });
+            let reanchor = !capture_clock
+                && (position == 0
+                    || marked_restart
+                    || rtp_target.is_none()
+                    || rtp_target.is_some_and(|target| {
+                        target.abs_diff(capture_target) > out_rate as u64 * 2
+                    })
+                    || sustained_drift);
+            let target = if capture_clock || reanchor {
+                anchor_ts = p.ts;
+                anchor_sample = capture_target;
                 capture_target
             } else {
-                rtp_target
+                rtp_target.unwrap_or(capture_target)
             };
-            let target = (target as u64).max(written);
+            // Clock recovery must remove previously accumulated overlap. Appending
+            // at max(target, written) would keep the delay forever after a burst.
+            let target = if reanchor {
+                target
+            } else {
+                target.max(written)
+            };
             let end = target
                 .checked_add(out.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("timeline overflow"))?;
             anyhow::ensure!(end <= maximum, "capture duration exceeds one hour");
-            write_silence(&mut destination, target - written)?;
+            if target < written {
+                destination.seek(SeekFrom::Start(target * 2))?;
+            } else {
+                write_silence(&mut destination, target - written)?;
+            }
             for sample in &out {
                 destination.write_all(&sample.to_le_bytes())?;
             }
@@ -538,6 +607,21 @@ fn decode_channel_to(
 
     destination.flush()?;
     Ok(written)
+}
+
+fn capture_sample(packet: &RtpPacket, origin: Duration, rate: u32) -> u64 {
+    (packet.capture.saturating_sub(origin).as_secs_f64() * rate as f64).round() as u64
+}
+
+fn timestamp_sample(
+    packet: &RtpPacket,
+    anchor_ts: u32,
+    anchor_sample: u64,
+    rate: u32,
+) -> Option<u64> {
+    let ticks = packet.ts.wrapping_sub(anchor_ts);
+    (ticks <= 0x8000_0000)
+        .then(|| anchor_sample + ticks as u64 * rate as u64 / packet.codec.rtp_clock_rate() as u64)
 }
 
 /// Unwrap the first recording epoch's 16-bit RTP sequences (in arrival order)
@@ -639,9 +723,8 @@ fn parse_frame(data: &[u8]) -> Option<(SocketAddr, SocketAddr, &[u8])> {
     }
 }
 
-/// Parse an RTP header, returning `(pt, seq, ts, ssrc, body)`. Handles CSRC and one
-/// extension header.
-fn parse_rtp(p: &[u8]) -> Option<(u8, u16, u32, u32, &[u8])> {
+/// Parse an RTP header and audio body, stripping CSRCs, extensions and padding.
+fn parse_rtp(p: &[u8]) -> Option<ParsedRtp<'_>> {
     if p.len() < 12 || (p[0] >> 6) != 2 {
         return None;
     }
@@ -662,7 +745,23 @@ fn parse_rtp(p: &[u8]) -> Option<(u8, u16, u32, u32, &[u8])> {
     if p.len() < offset {
         return None;
     }
-    Some((pt, seq, ts, ssrc, &p[offset..]))
+    let end = if p[0] & 0x20 != 0 {
+        let padding = *p.last()? as usize;
+        if padding == 0 || padding > p.len() - offset {
+            return None;
+        }
+        p.len() - padding
+    } else {
+        p.len()
+    };
+    Some(ParsedRtp {
+        pt,
+        seq,
+        ts,
+        ssrc,
+        marker: p[1] & 0x80 != 0,
+        body: &p[offset..end],
+    })
 }
 
 /// Sum several mono PCM buffers with saturation.
@@ -717,6 +816,7 @@ mod tests {
             ssrc: 1,
             seq,
             ts: 0,
+            marker: false,
             capture: Duration::ZERO,
             codec: AudioCodec::Pcmu,
             payload: Vec::new(),
@@ -755,7 +855,7 @@ mod tests {
             epoch: 0,
         };
         let mut encoded = tempfile::tempfile().unwrap();
-        let mut output = Vec::new();
+        let mut output = std::io::Cursor::new(Vec::new());
         let result = decode_channel_to(
             &mut channel,
             8000,
@@ -765,7 +865,7 @@ mod tests {
             8000 * MAX_DURATION_SECS,
         );
         assert!(result.is_err());
-        assert!(output.len() <= 320);
+        assert!(output.get_ref().len() <= 320);
     }
 
     #[test]
@@ -839,7 +939,7 @@ mod tests {
             epoch: 0,
         };
         let mut encoded = tempfile::tempfile().unwrap();
-        let mut output = Vec::new();
+        let mut output = std::io::Cursor::new(Vec::new());
         let count = decode_channel_to(
             &mut channel,
             8000,
@@ -850,7 +950,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count, 320);
-        assert!(output.chunks_exact(2).all(|s| s != [0, 0]));
+        assert!(output.get_ref().chunks_exact(2).all(|s| s != [0, 0]));
     }
 
     #[test]
@@ -869,6 +969,7 @@ mod tests {
                     ssrc: 1,
                     seq: 65_000,
                     ts: 3_000_000_000,
+                    marker: false,
                     capture: Duration::ZERO,
                     codec: AudioCodec::Pcmu,
                     payload: vec![0xff; 160],
@@ -880,6 +981,7 @@ mod tests {
                     ssrc: 1,
                     seq: 7,
                     ts: 17,
+                    marker: false,
                     capture: Duration::from_secs(3),
                     codec: AudioCodec::Pcmu,
                     payload: vec![0xff; 160],
@@ -889,7 +991,7 @@ mod tests {
             ],
         };
         let mut channel = channel;
-        let mut decoded = Vec::new();
+        let mut decoded = std::io::Cursor::new(Vec::new());
         let mut encoded = tempfile::tempfile().unwrap();
         decode_channel_to(
             &mut channel,
@@ -900,7 +1002,7 @@ mod tests {
             8000 * MAX_DURATION_SECS,
         )
         .expect("decodes independent epochs");
-        let decoded: Vec<_> = decoded.chunks_exact(2).collect();
+        let decoded: Vec<_> = decoded.get_ref().chunks_exact(2).collect();
         assert!(
             decoded.len() >= 24_160,
             "capture-time gap retained: {} samples",
@@ -913,6 +1015,152 @@ mod tests {
         );
     }
 
+    fn render_packets(packets: Vec<RtpPacket>) -> Vec<i16> {
+        let first_capture = packets.first().map(|p| p.capture);
+        let mut channel = Channel {
+            codec: Some(AudioCodec::Pcmu),
+            pt: Some(0),
+            first_capture,
+            packets,
+            epoch: 0,
+        };
+        let mut encoded = tempfile::tempfile().unwrap();
+        let mut output = std::io::Cursor::new(Vec::new());
+        let count = decode_channel_to(
+            &mut channel,
+            8000,
+            Duration::ZERO,
+            &mut encoded,
+            &mut output,
+            8000 * MAX_DURATION_SECS,
+        )
+        .unwrap();
+        output.get_ref()[..count as usize * 2]
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .collect()
+    }
+
+    fn audio_packet(seq: u16, capture_ms: u64, ts: u32, value: u8) -> RtpPacket {
+        let mut packet = pkt(seq);
+        packet.capture = Duration::from_millis(capture_ms);
+        packet.ts = ts;
+        packet.payload = vec![value; 160];
+        packet
+    }
+
+    #[test]
+    fn marked_talkspurt_keeps_a_gap_collapsed_by_the_sender() {
+        let first = audio_packet(1, 0, 8000, 0x20);
+        let mut resumed = audio_packet(2, 600, 8160, 0xa0);
+        resumed.marker = true;
+        let output = render_packets(vec![first, resumed]);
+        assert_eq!(output.len(), 4960);
+        assert!(output[160..4800].iter().all(|&sample| sample == 0));
+        assert!(output[4800..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn unmarked_clock_change_preserves_capture_alignment() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(2, 600, 8160, 0xa0),
+            audio_packet(3, 620, 8320, 0xa0),
+            audio_packet(4, 640, 8480, 0xa0),
+        ]);
+        assert_eq!(output.len(), 5280);
+        assert!(output[160..4800].iter().all(|&sample| sample == 0));
+        assert!(output[4800..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn burst_overlap_does_not_delay_the_next_marked_source() {
+        // Six 20 ms frames generated at once, followed by the real next frame.
+        let mut packets: Vec<_> = (0..6)
+            .map(|i| audio_packet(i + 1, 0, 8000 + i as u32 * 160, 0x20))
+            .collect();
+        let mut next = audio_packet(7, 20, 8960, 0xa0);
+        next.marker = true;
+        packets.push(next);
+        let output = render_packets(packets);
+        assert_eq!(
+            output.len(),
+            320,
+            "overlap must not survive as a trailing delay"
+        );
+        assert!(output[..160].iter().all(|&sample| sample < -1000));
+        assert!(output[160..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn isolated_late_arrival_keeps_the_rtp_clock() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(2, 300, 8160, 0xa0),
+            audio_packet(3, 40, 8320, 0x20),
+            audio_packet(4, 60, 8480, 0xa0),
+        ]);
+        assert_eq!(output.len(), 640);
+        assert!(output[160..320].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn reordered_first_packet_keeps_the_earliest_epoch_anchor() {
+        let output = render_packets(vec![
+            audio_packet(2, 20, 8160, 0xa0),
+            audio_packet(1, 40, 8000, 0x20),
+            audio_packet(3, 60, 8320, 0xa0),
+        ]);
+        assert_eq!(output.len(), 640);
+        assert!(output[..160].iter().all(|&sample| sample == 0));
+        assert!(output[160..320].iter().all(|&sample| sample < -1000));
+        assert!(output[320..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn duplicate_sequence_is_not_decoded_twice() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(1, 1, 8000, 0x20),
+            audio_packet(2, 20, 8160, 0xa0),
+        ]);
+        assert_eq!(output.len(), 320);
+        assert!(output[160..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn empty_opus_packet_does_not_generate_120_ms_of_concealment() {
+        let mut empty = pkt(2);
+        empty.codec = AudioCodec::Opus;
+        empty.capture = Duration::from_millis(20);
+        let output = render_packets(vec![audio_packet(1, 0, 8000, 0x20), empty]);
+        assert_eq!(output.len(), 160);
+    }
+
+    #[test]
+    fn isolated_foreign_timestamp_cannot_create_a_sparse_output() {
+        let output = render_packets(vec![
+            audio_packet(1, 0, 8000, 0x20),
+            audio_packet(2, 20, 1_000_000_000, 0xa0),
+        ]);
+        assert_eq!(output.len(), 320);
+        assert!(output[160..].iter().all(|&sample| sample > 1000));
+    }
+
+    #[test]
+    fn parse_rtp_removes_padding_and_rejects_invalid_lengths() {
+        let mut packet = vec![0xa0, 0x80, 0, 1];
+        packet.extend_from_slice(&[0; 8]);
+        packet.extend_from_slice(&[0x20, 0xa0, 0, 0, 3]);
+        let parsed = parse_rtp(&packet).unwrap();
+        assert!(parsed.marker);
+        assert_eq!(parsed.body, &[0x20, 0xa0]);
+        *packet.last_mut().unwrap() = 0;
+        assert!(parse_rtp(&packet).is_none());
+        *packet.last_mut().unwrap() = 6;
+        assert!(parse_rtp(&packet).is_none());
+    }
+
     #[test]
     fn parse_rtp_skips_csrc_and_extension() {
         // V=2, CC=1, X=1, PT=0; 1 CSRC (4 bytes); ext header (4-byte prefix + 1 word).
@@ -923,11 +1171,11 @@ mod tests {
         p.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01]); // ext: profile + length=1 word
         p.extend_from_slice(&[1, 2, 3, 4]); // 1 ext word
         p.extend_from_slice(&[0xAA, 0xBB]); // body
-        let (pt, seq, _ts, ssrc, body) = parse_rtp(&p).expect("parses");
-        assert_eq!(pt, 0);
-        assert_eq!(seq, 5);
-        assert_eq!(ssrc, 0x12345678);
-        assert_eq!(body, &[0xAA, 0xBB]);
+        let parsed = parse_rtp(&p).expect("parses");
+        assert_eq!(parsed.pt, 0);
+        assert_eq!(parsed.seq, 5);
+        assert_eq!(parsed.ssrc, 0x12345678);
+        assert_eq!(parsed.body, &[0xAA, 0xBB]);
     }
 
     #[test]

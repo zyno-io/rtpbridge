@@ -30,7 +30,7 @@ Create a send-only endpoint that plays audio from a local file or URL.
 | `cache_ttl_secs` | u32 | `300` | For URLs: cache lifetime in seconds. `0` = delete after use |
 | `cache_key` | string or null | `null` | Optional logical cache identity for URL sources. When set, it replaces the source URL portion of the cache key; request headers remain included. It is local to rtpbridge and is never sent in the download request. Reuse it only for immutable bytes; change it when the media changes. |
 | `shared` | bool | `false` | Share decode pipeline across sessions |
-| `timeout_ms` | u32 | `10000` | Max milliseconds to wait for download (URL sources only; ignored for local files). Min: 1, max: 60000 |
+| `timeout_ms` | u32 | `10000` | Timeout per active download attempt (URL sources only; ignored for local files). Timed-out attempts retry indefinitely with a 1-second delay. Queue time is excluded. Min: 1, max: 60000 |
 | `headers` | object or null | `null` | Optional HTTP headers for URL sources. Header values are included in the cache key so authenticated URLs do not share cached content across different headers |
 | `gain_db` | number | `0.0` | Playback gain in decibels; negative values attenuate, positive values amplify |
 
@@ -40,6 +40,14 @@ File endpoints are always **send-only** — they produce audio but don't receive
 
 The creation response contains only the endpoint ID and does not mean media has started. URL sources can
 still be downloading or buffering. Use `endpoint.file.started` as the authoritative playback boundary.
+
+URL downloads use one process-wide cache and one in-flight download per cache identity, regardless of
+`shared`. Concurrent callers wait for the same result, including across retries. The first caller sets
+the timeout for every attempt; joining callers do not start a separate deadline. Waiting for an available
+download slot does not consume the attempt timeout. Timeouts keep the endpoint buffering until a later
+attempt succeeds, the endpoint is removed, or the server shuts down. Removing the last waiting endpoint
+cancels the download and any retry delay. Other errors, such as HTTP failures or oversized files, remain
+terminal and emit `endpoint.file.finished` with reason `"error"`.
 
 ## endpoint.file.seek
 

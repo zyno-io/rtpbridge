@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::download_policy::DownloadPolicy;
 
+const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct FileCache {
     cache_dir: PathBuf,
@@ -94,7 +96,6 @@ pub struct DownloadRequest {
     pending: Option<Arc<Pending>>,
     receiver: Option<watch::Receiver<Option<Result<CacheLease, String>>>>,
     ready: Option<CacheLease>,
-    deadline: tokio::time::Instant,
     _permit: OwnedSemaphorePermit,
 }
 impl Drop for DownloadRequest {
@@ -115,18 +116,14 @@ impl DownloadRequest {
             .receiver
             .as_mut()
             .expect("pending request has a receiver");
-        let result = tokio::time::timeout_at(self.deadline, async {
-            loop {
-                let result = receiver.borrow_and_update().clone();
-                if let Some(result) = result {
-                    return result.map_err(anyhow::Error::msg);
-                }
-                let changed = receiver.changed().await;
-                changed.map_err(|_| anyhow::anyhow!("download worker ended"))?;
+        loop {
+            let result = receiver.borrow_and_update().clone();
+            if let Some(result) = result {
+                return result.map_err(anyhow::Error::msg);
             }
-        })
-        .await;
-        result.map_err(|_| anyhow::anyhow!("Download timeout including queue time"))?
+            let changed = receiver.changed().await;
+            changed.map_err(|_| anyhow::anyhow!("download worker ended"))?;
+        }
     }
 }
 
@@ -247,6 +244,8 @@ impl FileCache {
 
     /// Starts a URL download keyed by `cache_key` when supplied, otherwise by its source URL.
     /// Headers always remain part of the cache identity.
+    /// The first owner's `timeout_ms` bounds each active attempt; queueing and
+    /// joining an existing transfer have no deadline. Timeouts retry while owned.
     pub fn start_download_with_cache_key(
         &self,
         url: &str,
@@ -259,7 +258,6 @@ impl FileCache {
         if timeout_ms == 0 || timeout_ms > 60_000 {
             anyhow::bail!("download timeout must be 1..60000 ms");
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let permit = Arc::clone(&self.owners)
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("DOWNLOAD_BUSY"))?;
@@ -271,7 +269,6 @@ impl FileCache {
                 ready: Some(CacheLease(Arc::clone(&entry.file))),
                 pending: None,
                 receiver: None,
-                deadline,
                 _permit: permit,
             });
         }
@@ -283,7 +280,6 @@ impl FileCache {
                 ready: None,
                 pending: Some(Arc::clone(pending)),
                 receiver: Some(pending.result.subscribe()),
-                deadline,
                 _permit: permit,
             });
         }
@@ -306,7 +302,6 @@ impl FileCache {
             pending: Some(Arc::clone(&pending)),
             receiver: Some(receiver),
             ready: None,
-            deadline,
             _permit: permit,
         };
         let cache = self.clone();
@@ -319,7 +314,9 @@ impl FileCache {
             unpublished: Vec::new(),
         };
         tokio::spawn(async move {
-            cache.download(guard, url, headers, cache_ttl_secs).await;
+            cache
+                .download(guard, url, headers, cache_ttl_secs, timeout_ms)
+                .await;
         });
         Ok(request)
     }
@@ -357,13 +354,12 @@ impl FileCache {
         url: String,
         headers: Option<HashMap<String, String>>,
         ttl: u32,
+        timeout_ms: u32,
     ) {
         let cancel = guard.pending.cancel.clone();
         let result = tokio::select! {
             _ = cancel.cancelled() => Err(anyhow::anyhow!("download cancelled")),
-            result = tokio::time::timeout(Duration::from_secs(60), self.download_file(&mut guard, &url, headers.as_ref())) => {
-                result.unwrap_or_else(|_| Err(anyhow::anyhow!("Download timeout including queue time")))
-            }
+            result = self.download_with_retries(&mut guard, &url, headers.as_ref(), timeout_ms) => result,
         };
         match result {
             Ok(file) => {
@@ -394,14 +390,58 @@ impl FileCache {
         self.cleanup().await;
     }
 
+    async fn download_with_retries(
+        &self,
+        guard: &mut DownloadGuard,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+        timeout_ms: u32,
+    ) -> anyhow::Result<Arc<CachedFile>> {
+        loop {
+            // Queueing does not spend the attempt's timeout budget. All owners
+            // share this worker, including owners that arrive during a retry.
+            let acquired = self.download_semaphore.acquire().await;
+            let active = acquired.map_err(|_| anyhow::anyhow!("download service stopped"))?;
+            let result = tokio::time::timeout(
+                Duration::from_millis(u64::from(timeout_ms)),
+                self.download_file(guard, url, headers),
+            )
+            .await;
+            drop(active);
+            match result {
+                Err(_) => {}
+                Ok(Err(error))
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout)
+                    }) => {}
+                Ok(result) => return result,
+            }
+            tracing::warn!(
+                cache_key = %guard.key,
+                timeout_ms,
+                retry_delay_ms = DOWNLOAD_RETRY_DELAY.as_millis() as u64,
+                "playback download timed out; retrying"
+            );
+            // Retain accounting for every partial file until deletion succeeds,
+            // including files still held by a cancelled blocking storage job.
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .garbage
+                .append(&mut guard.unpublished);
+            self.cleanup().await;
+            tokio::time::sleep(DOWNLOAD_RETRY_DELAY).await;
+        }
+    }
+
     async fn download_file(
         &self,
         guard: &mut DownloadGuard,
         url: &str,
         headers: Option<&HashMap<String, String>>,
     ) -> anyhow::Result<Arc<CachedFile>> {
-        let acquired = self.download_semaphore.acquire().await;
-        let _active = acquired.map_err(|_| anyhow::anyhow!("download service stopped"))?;
         let reservation = self.reserve_disk()?;
         let path = self.cache_dir.join(format!(
             "rtpbridge-cache-{}{}",
@@ -440,8 +480,9 @@ impl FileCache {
         let mut bytes = 0u64;
         loop {
             let received = response.chunk().await;
-            let Some(chunk) =
-                received.map_err(|_| anyhow::anyhow!("failed to read playback body"))?
+            let Some(chunk) = received.map_err(|error| {
+                anyhow::Error::new(error.without_url()).context("failed to read playback body")
+            })?
             else {
                 break;
             };
@@ -1015,33 +1056,191 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
-    #[tokio::test]
-    async fn test_download_timeout() {
+    // Two attempts stall (before headers or mid-body), then one succeeds.
+    async fn retry_fixture(
+        stall_body: bool,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await;
         let listener = bound.unwrap();
         let addr = listener.local_addr().unwrap();
-
-        // Server accepts but never responds
+        let (attempt, attempts) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                // Hold the connection open without responding
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                drop(stream);
+            let mut connections = tokio::task::JoinSet::new();
+            for index in 0..3 {
+                let accepted = listener.accept().await;
+                let (mut stream, _) = accepted.unwrap();
+                let attempt = attempt.clone();
+                connections.spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut request = [0; 4096];
+                    let received = stream.read(&mut request).await;
+                    received.unwrap();
+                    attempt.send(tokio::time::Instant::now()).unwrap();
+                    if index < 2 {
+                        if stall_body {
+                            let written = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nba").await;
+                            written.unwrap();
+                        }
+                        // The timeout must close this connection before retrying.
+                        let closed = stream.read(&mut request).await;
+                        assert_eq!(closed.unwrap(), 0);
+                    } else {
+                        let written = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").await;
+                        written.unwrap();
+                    }
+                });
+            }
+            loop {
+                let completed = connections.join_next().await;
+                let Some(completed) = completed else { break };
+                completed.unwrap();
             }
         });
+        (format!("http://{addr}/slow.wav"), attempts, server)
+    }
 
-        let cache_dir = PathBuf::from("/tmp/rtpbridge-cache-timeout-test");
-        let _ = std::fs::remove_dir_all(&cache_dir);
-        let cache = FileCache::new(cache_dir.clone())
+    async fn assert_timeouts_retry_as_one_download(stall_body: bool) {
+        let (url, mut attempts, server) = retry_fixture(stall_body).await;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(directory.path().into())
             .unwrap()
             .with_policy(DownloadPolicy::loopback_only());
-        let url = format!("http://{}/slow.wav", addr);
+        let first = cache.start_download(&url, 60, 500, None).unwrap();
+        // A waiter's much shorter timeout must not interrupt the shared attempt.
+        let second = cache.start_download(&url, 60, 1, None).unwrap();
+        let first_started = tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await;
+        let first_started = first_started.unwrap().unwrap();
+        let second_started = tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await;
+        let second_started = second_started.unwrap().unwrap();
+        assert!(second_started.duration_since(first_started) >= DOWNLOAD_RETRY_DELAY);
+        // Join after an actual retry, then remove the original owner.
+        let third = cache.start_download(&url, 60, 1, None).unwrap();
+        drop(first);
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(second.wait(), third.wait())
+        })
+        .await;
+        let (second, third) = completed.unwrap();
+        let second = second.unwrap();
+        let third = third.unwrap();
+        assert_eq!(second.to_path_buf(), third.to_path_buf());
+        assert_eq!(std::fs::read(&second).unwrap(), b"data");
+        let third_started = attempts.recv().await;
+        let third_started = third_started.unwrap();
+        assert!(third_started.duration_since(second_started) >= DOWNLOAD_RETRY_DELAY);
+        let stopped = server.await;
+        stopped.unwrap();
+        let extra = attempts.recv().await;
+        assert!(extra.is_none(), "exactly three HTTP attempts");
+        let reused = cache.get_or_download(&url, 60, 1, None).await;
+        assert_eq!(reused.unwrap().to_path_buf(), second.to_path_buf());
+        cache.cleanup().await;
+        assert!(cache.state.lock().unwrap().garbage.is_empty());
+        assert_eq!(cache.disk_bytes.load(Ordering::Acquire), 4);
+        let files = std::fs::read_dir(directory.path()).unwrap();
+        assert_eq!(files.count(), 2, "only the lock and completed file remain");
+    }
 
-        let result = cache.get_or_download(&url, 60, 500, None).await; // 500ms timeout
-        assert!(result.is_err(), "timeout should return error");
+    #[tokio::test]
+    async fn header_timeouts_retry_with_shared_waiters_and_cache() {
+        assert_timeouts_retry_as_one_download(false).await;
+    }
 
+    #[tokio::test]
+    async fn body_timeouts_retry_and_clean_partial_files() {
+        assert_timeouts_retry_as_one_download(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_and_late_joining_owners_do_not_expire() {
+        let (url, requests, server) = fixture_server().await;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(directory.path().into())
+            .unwrap()
+            .with_policy(DownloadPolicy::loopback_only());
+        let acquired = cache.download_semaphore.acquire_many(16).await;
+        let active = acquired.unwrap();
+        let first = cache.start_download(&url, 60, 5000, None).unwrap();
+        let first = tokio::spawn(first.wait());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let second = cache.start_download(&url, 60, 1, None).unwrap();
+        let second = tokio::spawn(second.wait());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert!(!first.is_finished() && !second.is_finished());
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        tokio::time::resume();
+        drop(active);
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, second)
+        })
+        .await;
+        let (first, second) = completed.unwrap();
+        assert_eq!(
+            first.unwrap().unwrap().to_path_buf(),
+            second.unwrap().unwrap().to_path_buf()
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
-        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn last_owner_cancels_during_retry_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+        let listener = bound.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed, connection_closed) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let accepted = listener.accept().await;
+            let (mut stream, _) = accepted.unwrap();
+            let mut request = [0; 4096];
+            let received = stream.read(&mut request).await;
+            received.unwrap();
+            let written = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nba")
+                .await;
+            written.unwrap();
+            let received = stream.read(&mut request).await;
+            assert_eq!(received.unwrap(), 0);
+            closed.send(()).unwrap();
+            // A retry after the last owner leaves would open another connection.
+            let retried = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+            assert!(retried.is_err());
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(directory.path().into())
+            .unwrap()
+            .with_policy(DownloadPolicy::loopback_only());
+        let request = cache
+            .start_download(&format!("http://{addr}/slow.wav"), 60, 500, None)
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), connection_closed).await;
+        closed.unwrap().unwrap();
+        let cleaned = tokio::time::timeout(Duration::from_secs(1), async {
+            while cache.disk_bytes.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        cleaned.unwrap();
+        assert_eq!(cache.download_semaphore.available_permits(), 16);
+        drop(request);
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), async {
+            while !cache.state.lock().unwrap().inflight.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        cancelled.unwrap();
+        assert_eq!(cache.owners.available_permits(), 256);
+        let stopped = server.await;
+        stopped.unwrap();
+        assert_eq!(cache.disk_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -1301,8 +1500,7 @@ mod tests {
                 .start_download("http://127.0.0.1:9/other.wav", 0, 20, None)
                 .is_err()
         );
-        let result = request.wait().await;
-        assert!(result.unwrap_err().to_string().contains("timeout"));
+        drop(request);
         let cancelled = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if cache.state.lock().unwrap().inflight.is_empty() {

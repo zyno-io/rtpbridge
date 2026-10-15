@@ -141,7 +141,10 @@ impl DownloadPolicy {
                 }
             }
             let received = request.send().await;
-            let response = received.map_err(|_| anyhow::anyhow!("playback HTTP request failed"))?;
+            let response = received.map_err(|error| {
+                // Preserve timeout classification without retaining signed URLs.
+                anyhow::Error::new(error.without_url()).context("playback HTTP request failed")
+            })?;
             if response.status().is_redirection() {
                 if hop == 5 {
                     anyhow::bail!("playback redirect limit exceeded");

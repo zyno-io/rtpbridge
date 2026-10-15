@@ -414,7 +414,7 @@ max_cache_entries = 1000
 max_cache_bytes = 1073741824
 ```
 
-Download owner deadlines include admission queue time. A shared transfer has a maximum lifetime of 60 seconds. Removing the last owner cancels the transfer; another owner's shorter deadline cannot cancel a surviving owner's request. Overload returns `DOWNLOAD_BUSY` or `CACHE_FULL` without creating an unbounded waiting task.
+URL playback uses a process-wide cache and a single shared transfer per cache identity, independent of shared decoding. The first owner's `timeout_ms` bounds each active attempt (default 10 seconds, maximum 60 seconds); time waiting for a download slot is excluded. Joining owners wait for that transfer without a separate deadline. Timed-out attempts retry indefinitely with a one-second delay, keeping all waiting endpoints buffering. Each retry releases its active-download slot and cleans partial files before waiting again. Removing the last owner or shutting down cancels both active work and retry delays. Other download errors remain terminal. Owner, pending, entry and byte limits still apply; overload returns `DOWNLOAD_BUSY` or `CACHE_FULL` without creating an unbounded waiting task.
 
 Use a dedicated cache directory for each process. The server locks `.rtpbridge.lock` and recovers only files beginning `rtpbridge-cache-`. Files from older hash-name cache implementations are not automatically deleted; clear that old cache during a stopped-server migration if its disk space must be reclaimed. Header variants have separate cache identities, and playback retains the exact file lease until its decoder finishes.
 

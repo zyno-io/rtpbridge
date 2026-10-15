@@ -655,7 +655,7 @@ async fn test_url_playback_connection_refused() {
 }
 
 #[tokio::test]
-async fn test_url_playback_download_timeout() {
+async fn test_url_playback_download_timeout_keeps_buffering() {
     let tmp = TempDir::new().unwrap();
     let server = TestServer::builder()
         .media_dir(tmp.path().to_str().unwrap())
@@ -711,20 +711,22 @@ async fn test_url_playback_download_timeout() {
         .await;
     assert!(!result["endpoint_id"].as_str().unwrap().is_empty());
 
-    // Should get a file.finished error event within timeout + margin (skip state_changed)
+    // A source that remains stalled must keep buffering across retries.
     let event = client
         .recv_event_type("endpoint.file.finished", timing::scaled_ms(5000))
         .await;
     assert!(
-        event.is_some(),
-        "should receive error event for download timeout"
+        event.is_none(),
+        "download timeouts must not finish playback"
     );
-    let event = event.unwrap();
-    assert_eq!(
-        event["data"]["reason"].as_str().unwrap_or(""),
-        "error",
-        "reason should be error for timeout: {event}"
-    );
+    let info = client.request_ok("session.info", json!({})).await;
+    let endpoint = info["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|endpoint| endpoint["endpoint_id"] == result["endpoint_id"])
+        .unwrap();
+    assert_eq!(endpoint["state"], "buffering");
 
     http_handle.abort();
     client.request_ok("session.destroy", json!({})).await;

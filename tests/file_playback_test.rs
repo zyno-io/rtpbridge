@@ -832,22 +832,55 @@ async fn test_url_playback_http_404() {
     http_handle.abort();
 }
 
-/// Test: URL download timeout triggers error event
+/// Timed-out hold music stays buffering, shares retries across sessions, and
+/// starts sending RTP once the source recovers (with either decode mode).
 #[tokio::test]
-async fn test_url_playback_timeout() {
-    let tmp = TempDir::new().unwrap();
-    // HTTP server that accepts but never responds
-    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
+async fn test_url_playback_retries_timeouts_and_recovers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let tmp = TempDir::new().unwrap();
+    let wav_path = tmp.path().join("hold.wav");
+    generate_test_wav(&wav_path, 0.5, 440.0);
+    let wav = Arc::new(std::fs::read(&wav_path).unwrap());
+    let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+    let listener = bound.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recovered = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let serve = Arc::clone(&recovered);
+    let count = Arc::clone(&requests);
     let http_handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = http_listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                tokio::time::sleep(timing::scaled_ms(60000)).await;
-                drop(stream);
+            let accepted = listener.accept().await;
+            let (mut stream, _) = accepted.unwrap();
+            let serve = Arc::clone(&serve);
+            let count = Arc::clone(&count);
+            let wav = Arc::clone(&wav);
+            let attempt = attempt.clone();
+            connections.spawn(async move {
+                let mut request = [0; 4096];
+                let received = stream.read(&mut request).await;
+                received.unwrap();
+                let number = count.fetch_add(1, Ordering::Relaxed) + 1;
+                let ready = serve.load(Ordering::Acquire);
+                attempt.send(number).unwrap();
+                if ready {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav.len()
+                    );
+                    let written = stream.write_all(header.as_bytes()).await;
+                    written.unwrap();
+                    let written = stream.write_all(&wav).await;
+                    written.unwrap();
+                } else {
+                    // Remain stalled until rtpbridge cancels this attempt.
+                    let _ = stream.read(&mut request).await;
+                }
             });
         }
     });
@@ -856,41 +889,83 @@ async fn test_url_playback_timeout() {
         .media_dir(tmp.path().to_str().unwrap())
         .start()
         .await;
-    let mut client = TestControlClient::connect(&server.addr).await;
-    client.request_ok("session.create", json!({})).await;
+    let url = format!("http://{addr}/hold.wav");
+    let mut clients = Vec::new();
+    let mut peers = Vec::new();
+    let mut file_ids = Vec::new();
+    for shared in [false, true] {
+        let mut client = TestControlClient::connect(&server.addr).await;
+        client.request_ok("session.create", json!({})).await;
+        let result = client
+            .request_ok(
+                "endpoint.create_offer",
+                json!({"type": "rtp", "direction": "sendrecv"}),
+            )
+            .await;
+        let ep_id = result["endpoint_id"].as_str().unwrap().to_string();
+        let remote = parse_rtp_addr_from_sdp(result["sdp_offer"].as_str().unwrap()).unwrap();
+        let mut peer = TestRtpPeer::new().await;
+        client
+            .request_ok(
+                "endpoint.accept_answer",
+                json!({"endpoint_id": ep_id, "sdp": peer.make_sdp_answer()}),
+            )
+            .await;
+        peer.set_remote(remote);
+        peer.activate().await;
+        peer.start_recv();
+        let file = client
+            .request_ok(
+                "endpoint.create_with_file",
+                json!({"source": url, "timeout_ms": 500, "loop_count": null, "shared": shared}),
+            )
+            .await;
+        file_ids.push(file["endpoint_id"].clone());
+        clients.push(client);
+        peers.push(peer);
+    }
 
-    let url = format!("http://{}:{}/slow.wav", http_addr.ip(), http_addr.port());
-    let result = client
-        .request_ok(
-            "endpoint.create_with_file",
-            json!({"source": url, "timeout_ms": 500}),
-        )
-        .await;
-    let eid = result["endpoint_id"]
-        .as_str()
-        .expect("endpoint_id should be a string");
-    assert!(!eid.is_empty(), "endpoint_id should not be empty");
-
-    // Wait for timeout error event
-    let mut got_error = false;
-    for _ in 0..20 {
-        if let Some(event) = client.recv_event(timing::scaled_ms(500)).await {
-            let event_type = event["event"].as_str().unwrap_or("");
-            if event_type == "endpoint.file.finished"
-                || (event_type == "endpoint.state_changed"
-                    && event["data"]["new_state"].as_str() == Some("finished"))
-            {
-                got_error = true;
+    for expected in 1..=2 {
+        let attempt = tokio::time::timeout(timing::scaled_ms(5000), attempts.recv()).await;
+        assert_eq!(attempt.unwrap(), Some(expected));
+    }
+    // Both sessions have survived the first timeout and share the second attempt.
+    for (client, file_id) in clients.iter_mut().zip(&file_ids) {
+        let info = client.request_ok("session.info", json!({})).await;
+        let endpoint = info["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|endpoint| endpoint["endpoint_id"] == *file_id)
+            .unwrap();
+        assert_eq!(endpoint["state"], "buffering");
+    }
+    recovered.store(true, Ordering::Release);
+    for (client, file_id) in clients.iter_mut().zip(&file_ids) {
+        // A timeout must never emit file.finished before playback starts.
+        let deadline = tokio::time::Instant::now() + timing::scaled_ms(5000);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = client.recv_event(remaining).await;
+            let event = event.unwrap();
+            assert_ne!(event["event"], "endpoint.file.finished", "{event}");
+            if event["event"] == "endpoint.file.started" {
+                assert_eq!(event["data"]["endpoint_id"], *file_id);
                 break;
             }
         }
     }
-    assert!(
-        got_error,
-        "should receive error event for timed-out URL download"
-    );
-
-    client.request_ok("session.destroy", json!({})).await;
+    let received = tokio::time::timeout(timing::scaled_ms(2000), async {
+        while peers.iter().any(|peer| peer.received_count() == 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    received.expect("both callers should hear recovered hold music");
+    assert_eq!(requests.load(Ordering::Relaxed), 3, "one shared retry loop");
+    for mut client in clients {
+        client.request_ok("session.destroy", json!({})).await;
+    }
     http_handle.abort();
 }
 
@@ -1490,12 +1565,11 @@ async fn test_concurrent_url_downloads_deduplicated() {
         );
     }
 
-    // The HTTP server should have received at most 2 requests (one real download,
-    // possibly one retry — but not 4 separate downloads)
+    // All sessions use the same successful download.
     let total_requests = request_count.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        total_requests <= 2,
-        "file cache should deduplicate concurrent downloads: got {total_requests} HTTP requests for 4 sessions"
+    assert_eq!(
+        total_requests, 1,
+        "file cache should deduplicate concurrent downloads"
     );
 
     for mut client in clients {

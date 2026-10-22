@@ -1,5 +1,170 @@
 use super::*;
 
+fn yealink_sdp(pt: u8, direction: &str, key: &str) -> String {
+    format!(
+        "v=0\r\no=- 20115 20117 IN IP4 10.75.0.122\r\ns=SDP data\r\n\
+         c=IN IP4 10.75.0.122\r\nt=0 0\r\nm=audio 12670 RTP/SAVP {pt} 9 0 101\r\n\
+         a=rtpmap:{pt} opus/48000/2\r\n\
+         a=fmtp:{pt} sprop-maxcapturerate=16000; maxaveragebitrate=20000; maxplaybackrate=48000; useylrtx=1; useinbandfec=1\r\n\
+         a=rtpmap:9 G722/8000\r\na=rtpmap:0 PCMU/8000\r\n\
+         a=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n\
+         a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}\r\na={direction}\r\n"
+    )
+}
+
+async fn yealink_answered_endpoint(key: &str) -> RtpEndpoint {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 40000, 40100)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut opus = sdp::CODEC_OPUS;
+    opus.fmtp = Some(std::borrow::Cow::Owned(
+        sdp::OpusProfile {
+            bitrate: 30_000,
+            ..sdp::OpusProfile::advertised_default()
+        }
+        .fmtp(),
+    ));
+    let (mut endpoint, offer) = RtpEndpoint::create_offer(
+        EndpointId::new_v4(),
+        EndpointDirection::SendRecv,
+        pair,
+        "127.0.0.1".parse().unwrap(),
+        &[opus, sdp::CODEC_TELEPHONE_EVENT],
+        RtpMediaSecurity::Srtp,
+        tx,
+    )
+    .unwrap();
+    assert!(!offer.contains("useylrtx"));
+    endpoint
+        .accept_answer(&yealink_sdp(111, "sendrecv", key).replace("111 9 0 101", "111 101"))
+        .unwrap();
+    endpoint
+}
+
+#[tokio::test]
+async fn reinvite_answer_advertises_local_opus_capabilities() {
+    let key = base64_encode(&[7; 30]);
+    let mut ep = yealink_answered_endpoint(&key).await;
+    let local_profile = ep.opus_receive_profile;
+    for direction in ["sendonly", "sendrecv", "sendonly", "sendrecv"] {
+        let offer = yealink_sdp(107, direction, &key)
+            .replace("0 101", "0 105")
+            .replace("rtpmap:101", "rtpmap:105");
+        let answer = ep.update_remote_sdp(&offer).unwrap();
+        assert!(
+            !answer.contains("useylrtx"),
+            "must not enable an unsupported vendor mode: {answer}"
+        );
+        let parsed = sdp::parse_sdp(&answer);
+        assert_eq!(parsed.opus_profile, Some(local_profile));
+        assert_eq!(parsed.codecs[0].pt, 107);
+        assert_eq!(ep.send_codec.as_ref().unwrap().pt, 107);
+        assert_eq!(ep.telephone_event_pt, Some(105));
+        assert_eq!(parsed.telephone_event_pt, Some(105));
+        assert_eq!(ep.telephone_event_clock_rate, 8000);
+        assert_eq!(
+            sdp::OpusProfile::from_codec(ep.send_codec.as_ref().unwrap()).bitrate,
+            20_000
+        );
+    }
+}
+
+#[tokio::test]
+async fn reinvite_remapped_opus_restores_bidirectional_srtp_and_rejects_replay() {
+    use crate::media::codec::{AudioDecoder, AudioEncoder, OpusDecoder, OpusEncoder};
+    let key = base64_encode(&[7; 30]);
+    let mut ep = yealink_answered_endpoint(&key).await;
+    let tx_key = ep.srtp_tx_key_b64.clone().unwrap();
+    let mut phone_tx = SrtpContext::from_sdes_key(&key).unwrap();
+    let mut phone_rx = SrtpContext::from_sdes_key(&tx_key).unwrap();
+    let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = phone.local_addr().unwrap();
+    let mut encoder = OpusEncoder::new().unwrap();
+    let mut payload = Vec::new();
+    encoder.encode(&vec![1000; 960], &mut payload).unwrap();
+    let first = phone_tx
+        .protect(&RtpHeader::build(111, 65535, 0, 42, false, &payload))
+        .unwrap();
+    assert!(ep.handle_rtp(&first, source).is_some());
+    ep.update_remote_sdp(&yealink_sdp(107, "sendonly", &key))
+        .unwrap();
+    ep.update_remote_sdp(&yealink_sdp(107, "sendrecv", &key))
+        .unwrap();
+    assert!(
+        ep.handle_rtp(&first, source).is_none(),
+        "unchanged SDES key must retain replay history"
+    );
+    let source_id = EndpointId::new_v4();
+    let mut decoder = OpusDecoder::new().unwrap();
+    let mut pcm = Vec::new();
+    for sequence in 0..100u16 {
+        let timestamp = u32::from(sequence + 1) * 960;
+        let protected = phone_tx
+            .protect(&RtpHeader::build(
+                107, sequence, timestamp, 42, false, &payload,
+            ))
+            .unwrap();
+        let inbound = ep
+            .handle_rtp(&protected, source)
+            .expect("resumed uplink must accept the negotiated payload type");
+        assert!(
+            ep.handle_rtp(&protected, source).is_none(),
+            "a resumed SRTP packet cannot be replayed"
+        );
+        decoder.decode(&inbound.payload, &mut pcm).unwrap();
+        assert_eq!(pcm.len(), 960);
+        let packet = RoutedRtpPacket {
+            source_endpoint_id: source_id,
+            payload_type: ep.send_codec.as_ref().unwrap().pt,
+            sequence_number: sequence,
+            timestamp,
+            ssrc: 123,
+            marker: false,
+            payload: payload.clone(),
+        };
+        ep.write_rtp(&packet, &Metrics::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buffer = [0; 2048];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(1), phone.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        let clear = phone_rx.unprotect(&buffer[..length]).unwrap();
+        let header = RtpHeader::parse(&clear).unwrap();
+        assert_eq!(
+            header.payload_type, 107,
+            "downlink must use the new remote receive mapping"
+        );
+        decoder.decode(header.payload(&clear), &mut pcm).unwrap();
+        assert_eq!(pcm.len(), 960);
+    }
+    assert_eq!(ep.stats.inbound_packets, 101);
+    assert_eq!(ep.rtcp_stats.cumulative_lost(), 0);
+}
+
+#[tokio::test]
+async fn reinvite_rejects_removed_encoding_without_mutating_media() {
+    let key = base64_encode(&[7; 30]);
+    let mut ep = yealink_answered_endpoint(&key).await;
+    let codec = ep.send_codec.clone();
+    let address = ep.remote_rtp_addr;
+    let direction = ep.config.direction;
+    let offer = yealink_sdp(107, "inactive", &key);
+    for invalid in [
+        offer.replace("107 9 0 101", "9 0 101"),
+        offer.replace("useylrtx=1", "minptime=40"),
+    ] {
+        assert!(ep.update_remote_sdp(&invalid).is_err());
+        assert_eq!(ep.send_codec, codec);
+        assert_eq!(ep.remote_rtp_addr, address);
+        assert_eq!(ep.config.direction, direction);
+    }
+}
+
 // ── is_rtcp_mux_packet tests ────────────────────────────────────
 
 #[test]

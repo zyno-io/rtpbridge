@@ -52,6 +52,19 @@ resets the outbound sequence/timestamp timeline so the receiver can anchor the
 resumed audio. This boundary is an RTP write, not proof that a packet reached
 the socket.
 
+### RTP re-INVITE negotiation
+
+Hold/resume re-INVITEs retain the established audio encoding, rather than selecting a
+different encoding from a reordered offer. The new offer supplies that encoding's
+payload mapping and remote receive constraints, plus the offered telephone-event mapping.
+An offer that removes the established encoding or requires unsupported packetization
+fails before changing media state. Answers describe the bridge's own receive capabilities;
+remote Opus `fmtp` parameters, including vendor extensions, are never reflected as local
+capabilities. The local receive profile, SRTP transmit context, and receive replay protection
+survive renegotiation. A new accepted payload mapping changes both emitted RTP and ingress
+classification; one previous audio mapping remains accepted during the next negotiation
+interval for packets already in flight. It is never advertised in the new answer.
+
 ### Per-Endpoint Sockets
 
 Each socket-backed endpoint binds its own UDP socket(s) rather than sharing a mux. Session-created WebRTC endpoints bind one socket per configured media address family, with ICE multiplexing RTP/RTCP and DTLS/SRTP on that port. Both offer and answer creation use the inclusive `rtp_port_range` by default; optional `webrtc_port_range` overrides it for WebRTC only. `MediaBindings` carries the effective range for managers created directly or from configuration. Allocation starts at a random port, scans each port at most once, and skips addresses already in use. Exhaustion or another bind error fails endpoint creation; it never falls back outside the effective range. ICE host candidates advertise the actual bound socket addresses. A failed dual-stack allocation drops any sockets already bound for that endpoint.

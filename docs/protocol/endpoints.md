@@ -258,6 +258,7 @@ Update an RTP endpoint from a re-INVITE SDP body while retaining the established
 The offered payload mapping and remote receive constraints are renegotiated for that encoding;
 codec reordering cannot switch the call to a different encoding. Removing that encoding or
 requiring unsupported packetization rejects the command before changing endpoint state.
+Reassigning an active recognized payload type to another encoding or event mapping also rejects.
 The answer advertises local receive capabilities, never the peer's Opus `fmtp` or vendor extensions.
 
 ```json

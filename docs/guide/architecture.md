@@ -64,6 +64,7 @@ capabilities. The local receive profile, SRTP transmit context, and receive repl
 survive renegotiation. A new accepted payload mapping changes both emitted RTP and ingress
 classification; one previous audio mapping remains accepted during the next negotiation
 interval for packets already in flight. It is never advertised in the new answer.
+An active recognized payload type cannot be reassigned to a different encoding or event mapping.
 
 ### Per-Endpoint Sockets
 

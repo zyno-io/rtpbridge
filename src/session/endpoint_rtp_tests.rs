@@ -157,6 +157,9 @@ async fn reinvite_rejects_removed_encoding_without_mutating_media() {
     for invalid in [
         offer.replace("107 9 0 101", "9 0 101"),
         offer.replace("useylrtx=1", "minptime=40"),
+        offer
+            .replace("0 101", "0 111")
+            .replace("rtpmap:101", "rtpmap:111"),
     ] {
         assert!(ep.update_remote_sdp(&invalid).is_err());
         assert_eq!(ep.send_codec, codec);

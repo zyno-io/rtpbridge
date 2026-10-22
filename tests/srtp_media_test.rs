@@ -47,6 +47,149 @@ fn make_srtp_answer(peer: &TestRtpPeer, crypto_key: &str) -> String {
     )
 }
 
+/// Exercise the control API and session routing with the observed Yealink
+/// 111 -> 107 Opus remap, independent SDES keys, and uninterrupted SRTP state.
+#[tokio::test]
+async fn test_srtp_opus_hold_resume_payload_remap_routes_fresh_audio_both_ways() {
+    use rtpbridge::media::codec::{AudioDecoder, AudioEncoder, OpusDecoder, OpusEncoder};
+    use rtpbridge::media::rtp::RtpHeader;
+
+    let server = TestServer::start().await;
+    let mut client = TestControlClient::connect(&server.addr).await;
+    client.request_ok("session.create", json!({})).await;
+    let mut peers = [TestRtpPeer::new().await, TestRtpPeer::new().await];
+    let mut endpoints = Vec::new();
+    let mut addresses = Vec::new();
+    let mut transmit = Vec::new();
+    let mut receive = Vec::new();
+    let keys = [
+        "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH",
+        "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+    ];
+    let opus_sdp = |peer: &TestRtpPeer, key: &str, pt: u8, direction: &str| {
+        make_srtp_answer(peer, key)
+            .replace("RTP/SAVP 0 101", &format!("RTP/SAVP {pt} 101"))
+            .replace("a=rtpmap:0 PCMU/8000", &format!("a=rtpmap:{pt} opus/48000/2\r\na=fmtp:{pt} maxaveragebitrate=20000;useinbandfec=1;useylrtx=1"))
+            .replace("a=sendrecv", &format!("a={direction}"))
+    };
+    for (index, peer) in peers.iter_mut().enumerate() {
+        let offer = client
+            .request_ok(
+                "endpoint.create_offer",
+                json!({
+                    "type": "rtp", "direction": "sendrecv", "srtp": true, "codecs": ["opus"]
+                }),
+            )
+            .await;
+        let id = offer["endpoint_id"].as_str().unwrap().to_string();
+        let sdp = offer["sdp_offer"].as_str().unwrap();
+        let address = parse_rtp_addr_from_sdp(sdp).unwrap();
+        let local_key = parse_crypto_key_from_sdp(sdp).unwrap();
+        client
+            .request_ok(
+                "endpoint.accept_answer",
+                json!({
+                    "endpoint_id": id, "sdp": opus_sdp(peer, keys[index], 111, "sendrecv")
+                }),
+            )
+            .await;
+        peer.set_remote(address);
+        peer.start_recv();
+        endpoints.push(id);
+        addresses.push(address);
+        transmit.push(SrtpContext::from_sdes_key(keys[index]).unwrap());
+        receive.push(SrtpContext::from_sdes_key(&local_key).unwrap());
+    }
+    let mut encoder = OpusEncoder::new().unwrap();
+    let mut payload = Vec::new();
+    encoder.encode(&vec![1000; 960], &mut payload).unwrap();
+    // Prime both symmetric RTP tuples and establish media before the hold.
+    for sequence in 0..10u16 {
+        for index in 0..2 {
+            let packet = build_rtp_packet(
+                111,
+                sequence,
+                u32::from(sequence) * 960,
+                42 + index as u32,
+                false,
+                &payload,
+            );
+            let encrypted = transmit[index].protect(&packet).unwrap();
+            peers[index]
+                .socket
+                .send_to(&encrypted, addresses[index])
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(timing::PACING).await;
+    }
+    tokio::time::sleep(timing::scaled_ms(100)).await;
+    for direction in ["sendonly", "sendrecv"] {
+        client.request_ok("endpoint.update_direction", json!({
+            "endpoint_id": endpoints[1], "direction": if direction == "sendonly" { "inactive" } else { "sendrecv" }
+        })).await;
+        let answer = client
+            .request_ok(
+                "endpoint.rtp.reinvite",
+                json!({
+                    "endpoint_id": endpoints[1], "sdp": opus_sdp(&peers[1], keys[1], 107, direction)
+                }),
+            )
+            .await;
+        let sdp = answer["sdp_answer"].as_str().unwrap();
+        assert!(sdp.contains("a=rtpmap:107 opus/48000/2"), "{sdp}");
+        assert!(
+            !sdp.contains("useylrtx"),
+            "must not advertise unsupported phone capability: {sdp}"
+        );
+    }
+    // New timestamps distinguish resumed audio from buffered pre-hold frames.
+    for sequence in 10..130u16 {
+        for index in 0..2 {
+            let packet = build_rtp_packet(
+                if index == 0 { 111 } else { 107 },
+                sequence,
+                u32::from(sequence) * 960,
+                42 + index as u32,
+                false,
+                &payload,
+            );
+            let encrypted = transmit[index].protect(&packet).unwrap();
+            peers[index]
+                .socket
+                .send_to(&encrypted, addresses[index])
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(timing::PACING).await;
+    }
+    tokio::time::sleep(timing::scaled_ms(200)).await;
+    for index in 0..2 {
+        let mut decoded = 0;
+        let mut decoder = OpusDecoder::new().unwrap();
+        for encrypted in peers[index].all_received_raw().await {
+            // RTCP shares this socket; only media is passed to the SRTP context.
+            if encrypted[1] & 0x7f != if index == 0 { 111 } else { 107 } {
+                continue;
+            }
+            let clear = receive[index].unprotect(&encrypted).unwrap();
+            let header = RtpHeader::parse(&clear).unwrap();
+            if header.timestamp < 10 * 960 {
+                continue;
+            }
+            let mut pcm = Vec::new();
+            decoder.decode(header.payload(&clear), &mut pcm).unwrap();
+            assert_eq!(pcm.len(), 960);
+            decoded += 1;
+        }
+        assert!(
+            decoded >= 100,
+            "peer {index} decoded only {decoded} fresh post-resume Opus frames"
+        );
+    }
+    client.request_ok("session.destroy", json!({})).await;
+}
+
 /// Test: Verify SRTP-encrypted media packets flow through the bridge.
 ///
 /// The bridge creates SRTP endpoints with crypto keys. Peers use those keys

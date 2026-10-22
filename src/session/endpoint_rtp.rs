@@ -1051,6 +1051,18 @@ impl RtpEndpoint {
             self.validate_remote_srtp_lifetime_update(crypto)?;
         }
 
+        for offered in &parsed.codecs {
+            if self.codecs.iter().any(|current| {
+                current.pt == offered.pt
+                    && (!current.name.eq_ignore_ascii_case(offered.name)
+                        || current.clock_rate != offered.clock_rate
+                        || current.channels != offered.channels)
+            }) {
+                anyhow::bail!(
+                    "SDP re-INVITE reassigns an active payload type to a different encoding"
+                );
+            }
+        }
         let send_codec = match &self.send_codec {
             Some(previous) => parsed.codecs.iter().find(|codec| {
                 codec.name.eq_ignore_ascii_case(previous.name)
@@ -1076,7 +1088,15 @@ impl RtpEndpoint {
         // Keep one old audio mapping for packets already in flight. Never
         // advertise it or retain an alias whose PT the new offer reassigned.
         if let Some(previous) = &self.send_codec
-            && !parsed.codecs.iter().any(|codec| codec.pt == previous.pt)
+            && !parsed
+                .selected_audio_section
+                .and_then(|index| parsed.media_sections.get(index))
+                .is_some_and(|section| {
+                    section
+                        .formats
+                        .iter()
+                        .any(|format| format.parse::<u8>().ok() == Some(previous.pt))
+                })
         {
             codecs.push(previous.clone());
         }

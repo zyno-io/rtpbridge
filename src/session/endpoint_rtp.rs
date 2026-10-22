@@ -1019,17 +1019,10 @@ impl RtpEndpoint {
         Ok(())
     }
 
-    /// Like `accept_answer` but only updates address and SRTP state — codecs
-    /// are intentionally left untouched.  Used for re-INVITE hold/unhold where
-    /// the phone may advertise a different codec list or payload-type mapping
-    /// that would corrupt the endpoint's send_codec if blindly accepted.
-    ///
-    /// Returns an answer SDP describing the endpoint's current state. The
-    /// codec list is reordered so that `send_codec` is listed first — this is
-    /// important for phones (e.g. Grandstream GXP21xx) that re-derive their
-    /// outbound codec from the first PT in the answer; without reordering they
-    /// would switch to the offerer's preferred codec while we keep sending the
-    /// originally-negotiated one, causing one-way audio after hold/unhold.
+    /// Retain the established encoding across hold/resume while renegotiating
+    /// its payload mapping and remote receive constraints. Offer ordering must
+    /// not select a different encoding, and peer fmtp must not become our own
+    /// advertised receive capabilities.
     pub fn update_remote_sdp_with_rtp_mode(
         &mut self,
         sdp: &str,
@@ -1057,6 +1050,60 @@ impl RtpEndpoint {
         if let Some(ref crypto) = parsed.crypto {
             self.validate_remote_srtp_lifetime_update(crypto)?;
         }
+
+        for offered in &parsed.codecs {
+            if self.codecs.iter().any(|current| {
+                current.pt == offered.pt
+                    && (!current.name.eq_ignore_ascii_case(offered.name)
+                        || current.clock_rate != offered.clock_rate
+                        || current.channels != offered.channels)
+            }) {
+                anyhow::bail!(
+                    "SDP re-INVITE reassigns an active payload type to a different encoding"
+                );
+            }
+        }
+        let send_codec = match &self.send_codec {
+            Some(previous) => parsed.codecs.iter().find(|codec| {
+                codec.name.eq_ignore_ascii_case(previous.name)
+                    && codec.clock_rate == previous.clock_rate
+                    && codec.channels == previous.channels
+            }),
+            None => sdp::select_answer_codec(&parsed.codecs),
+        }
+        .ok_or_else(|| anyhow::anyhow!("SDP re-INVITE removes the established audio encoding or requires unsupported packetization"))?
+        .clone();
+        let telephone = sdp::select_telephone_event_codec(&parsed.codecs, send_codec.clock_rate);
+        let mut codecs = vec![send_codec.clone()];
+        codecs.extend(telephone.cloned());
+
+        // The remote fmtp constrains our encoder. Our answer describes our own
+        // decoder, just as the initial offer does. Reflecting e.g. useylrtx=1
+        // would enable a vendor mode the media bridge does not implement.
+        let mut local_codecs = codecs.clone();
+        if send_codec.name == "opus" {
+            local_codecs[0].fmtp = Some(self.opus_receive_profile.fmtp().into());
+            local_codecs[0].maxptime = Some(self.opus_receive_profile.max_packet_ms);
+        }
+        // Keep one old audio mapping for packets already in flight. Never
+        // advertise it or retain an alias whose PT the new offer reassigned.
+        if let Some(previous) = &self.send_codec
+            && !parsed
+                .selected_audio_section
+                .and_then(|index| parsed.media_sections.get(index))
+                .is_some_and(|section| {
+                    section
+                        .formats
+                        .iter()
+                        .any(|format| format.parse::<u8>().ok() == Some(previous.pt))
+                })
+        {
+            codecs.push(previous.clone());
+        }
+        self.codecs = codecs;
+        self.send_codec = Some(send_codec);
+        self.telephone_event_pt = telephone.map(|codec| codec.pt);
+        self.telephone_event_clock_rate = telephone.map_or(8000, |codec| codec.clock_rate);
 
         // Apply remote SDP direction by default unless an explicit manual
         // override is active via endpoint.update_direction.
@@ -1137,24 +1184,7 @@ impl RtpEndpoint {
         // private SDP destinations must produce validated media before sending.
         self.remote_ssrc = None;
 
-        // Build the answer SDP. send_codec goes first so the peer sends us the
-        // codec we're already sending (RFC 3264 — answerer's first listed PT
-        // is what the offerer's device transmits).
-        let bind_ip = self.local_rtp_addr.ip();
-        let mut answer_codecs: Vec<&SdpCodec> = Vec::new();
-        if let Some(ref send) = self.send_codec {
-            answer_codecs.push(send);
-        }
-        for c in self.codecs.iter() {
-            if matches!(self.send_codec, Some(ref send) if send.pt == c.pt) {
-                continue;
-            }
-            answer_codecs.push(c);
-        }
-
-        // If SRTP is active, repeat our TX key in the answer (the peer is
-        // still using it to decrypt our outbound packets). Mirror tag/suite
-        // from the offer if present; otherwise use the codebase default.
+        let local_refs: Vec<_> = local_codecs.iter().collect();
         let answer_crypto = self.srtp_tx_key_b64.as_ref().map(|key| {
             let (tag, suite) = parsed
                 .crypto
@@ -1168,17 +1198,14 @@ impl RtpEndpoint {
                 key_lifetime_packets: None,
             }
         });
-
-        let answer = sdp::generate_sdp_answer_for_offer(
-            SocketAddr::new(bind_ip, self.local_rtp_addr.port()),
+        sdp::generate_sdp_answer_for_offer(
+            self.local_rtp_addr,
             self.local_rtp_addr.port(),
-            &answer_codecs,
+            &local_refs,
             answer_crypto.as_ref(),
             self.id.as_u128() as u64,
             &parsed,
-        )?;
-
-        Ok(answer)
+        )
     }
 
     /// Whether this endpoint has SRTP decryption configured.

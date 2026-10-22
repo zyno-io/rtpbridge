@@ -399,7 +399,7 @@ pub struct EndpointUpdateDirectionParams {
     pub direction: EndpointDirectionUpdate,
 }
 
-// ── Update Remote SDP (address + SRTP only, no codec changes) ─────
+// ── Update Remote SDP (retain encoding, renegotiate wire parameters) ─────
 
 #[derive(Debug, Deserialize)]
 pub struct EndpointUpdateRemoteSdpParams {

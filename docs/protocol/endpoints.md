@@ -254,7 +254,12 @@ answer; omit it to preserve the current policy.
 
 ### endpoint.rtp.reinvite
 
-Update an RTP endpoint from a re-INVITE SDP body without touching codec state. Use this for hold/unhold flows where the peer may send a different codec list/PT mapping; applying that SDP through `endpoint.rtp.accept_answer` can corrupt codec/PT state.
+Update an RTP endpoint from a re-INVITE SDP body while retaining the established audio encoding.
+The offered payload mapping and remote receive constraints are renegotiated for that encoding;
+codec reordering cannot switch the call to a different encoding. Removing that encoding or
+requiring unsupported packetization rejects the command before changing endpoint state.
+Reassigning an active recognized payload type to another encoding or event mapping also rejects.
+The answer advertises local receive capabilities, never the peer's Opus `fmtp` or vendor extensions.
 
 ```json
 {
@@ -281,13 +286,14 @@ Update an RTP endpoint from a re-INVITE SDP body without touching codec state. U
 **What it updates:**
 - Remote RTP/RTCP addresses (`rtcp-mux` and `a=rtcp:` aware)
 - SRTP RX key (if changed) with 5-second dual-context transition
-- SRTP/SRTCP RX replay/sequence state (reset for resumed streams)
+- Audio payload mapping and remote receive constraints for the retained encoding
+- Telephone-event payload mapping and clock
 - Remote SSRC tracker (relearned from next inbound packet)
 
 **What it does NOT update:**
-- `codecs`
-- `send_codec`
-- `telephone_event_pt`
+- The selected audio encoding and its clock rate
+- Local Opus receive capabilities
+- SRTP/SRTCP RX replay/sequence state when the key is unchanged
 - Outbound SRTP/SRTCP state
 
 Only supported on RTP endpoints.

@@ -140,6 +140,7 @@ pub struct ServerInfoParams {}
 
 #[derive(Debug, Serialize)]
 pub struct ServerInfoResult {
+    pub max_endpoints_per_session: usize,
     pub capabilities: Vec<&'static str>,
     pub hostname: String,
     pub version: &'static str,
@@ -286,6 +287,8 @@ pub struct EndpointCreateWithFileParams {
     pub cache_key: Option<String>,
     #[serde(default)]
     pub shared: bool,
+    #[serde(default)]
+    pub start_paused: bool,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u32,
     #[serde(default)]
@@ -1361,5 +1364,19 @@ mod tests {
     fn session_state_invalid_fails() {
         let result = serde_json::from_str::<SessionState>(r#""unknown""#);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod announcement_contract_tests {
+    use super::*;
+    #[test]
+    fn announcement_paused_flag_is_explicit_and_legacy_default_is_false() {
+        let legacy: EndpointCreateWithFileParams =
+            serde_json::from_str(r#"{"source":"test.wav"}"#).unwrap();
+        assert!(!legacy.start_paused);
+        let prepared: EndpointCreateWithFileParams =
+            serde_json::from_str(r#"{"source":"test.wav","start_paused":true}"#).unwrap();
+        assert!(prepared.start_paused);
     }
 }

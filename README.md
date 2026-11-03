@@ -80,7 +80,7 @@ rtp_port_range = [30000, 39999]
 disconnect_timeout_secs = 30
 shutdown_max_wait_secs = 300
 max_sessions = 10000
-max_endpoints_per_session = 20
+max_endpoints_per_session = 36 # 35 announcement recipients + one file source
 max_recordings_per_session = 100
 session_idle_timeout_secs = 0     # 0 = disabled
 recording_dir = "/var/lib/rtpbridge/recordings"

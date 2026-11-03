@@ -442,6 +442,7 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         "endpoint.create_with_file" => &[
             "source",
             "start_ms",
+            "start_paused",
             "loop_count",
             "cache_ttl_secs",
             "shared",
@@ -484,7 +485,13 @@ fn response_fields(method: &str) -> &'static [&'static str] {
             "fax_detect_active",
         ],
         "session.list" => &["sessions"],
-        "server.info" => &["hostname", "version", "media_ip", "capabilities"],
+        "server.info" => &[
+            "hostname",
+            "version",
+            "media_ip",
+            "capabilities",
+            "max_endpoints_per_session",
+        ],
         "session.timeline.mark" => &["marked_at_epoch_ms"],
         "endpoint.create_from_offer"
         | "endpoint.webrtc.create_from_offer"

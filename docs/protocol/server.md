@@ -31,3 +31,5 @@ report `canary-Y.Md.Hmm` from the commit timestamp in UTC.
 `trusted_rtp_peer` advertises support for `symmetric_rtp` on plain RTP creation,
 answer acceptance, and re-INVITE commands. Require this capability before using
 `symmetric_rtp: false`; older servers may ignore unknown parameters.
+
+`server.info.max_endpoints_per_session` reports the configured per-session endpoint budget. Capability `prepared_file_playback` advertises atomic paused file preparation. The budget counts every endpoint, including files and tones.

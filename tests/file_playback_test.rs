@@ -1818,3 +1818,123 @@ async fn test_file_seek() {
 
     client.request_ok("session.destroy", json!({})).await;
 }
+
+/// A prepared source must retain its prefix while 35 phones negotiate. No phone
+/// source is distributed, and a departing phone cannot stop the shared file.
+#[tokio::test]
+async fn announcement_prepared_file_fans_out_to_35_isolated_phones() {
+    let tmp = TempDir::new().unwrap();
+    let server = TestServer::builder()
+        .media_dir(tmp.path().to_str().unwrap())
+        .max_endpoints_per_session(36)
+        .start()
+        .await;
+    let mut client = TestControlClient::connect(&server.addr).await;
+    let info = client.request_ok("server.info", json!({})).await;
+    assert_eq!(info["max_endpoints_per_session"], 36);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("prepared_file_playback"))
+    );
+    client.request_ok("session.create", json!({})).await;
+    let path = tmp.path().join("announcement.wav");
+    generate_test_wav(&path, 2.0, 440.0);
+    let file = client
+        .request_ok(
+            "endpoint.create_with_file",
+            json!({
+                "source": path, "shared": false, "start_paused": true, "loop_count": 0
+            }),
+        )
+        .await;
+    let file_id = file["endpoint_id"].as_str().unwrap();
+    let ready = client
+        .recv_event_type("endpoint.file.ready", timing::scaled_ms(5000))
+        .await
+        .unwrap();
+    assert_eq!(ready["data"]["endpoint_id"], file_id);
+    let mut phones = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..35 {
+        let endpoint = client
+            .request_ok(
+                "endpoint.rtp.create_offer",
+                json!({
+                    "direction": "inactive", "codecs": ["PCMU"]
+                }),
+            )
+            .await;
+        let id = endpoint["endpoint_id"].as_str().unwrap().to_owned();
+        let mut phone = TestRtpPeer::new().await;
+        phone.set_remote(parse_rtp_addr_from_sdp(endpoint["sdp_offer"].as_str().unwrap()).unwrap());
+        client
+            .request_ok(
+                "endpoint.rtp.accept_answer",
+                json!({ "endpoint_id": id, "sdp": phone.make_sdp_answer() }),
+            )
+            .await;
+        phone.start_recv();
+        ids.push(id);
+        phones.push(phone);
+    }
+    let overflow = client
+        .request("endpoint.rtp.create_offer", json!({"direction":"inactive"}))
+        .await;
+    assert!(overflow.get("error").is_some());
+    tokio::time::sleep(timing::scaled_ms(200)).await;
+    assert!(
+        phones.iter().all(|p| p.received_count() == 0),
+        "prepared file emitted audio"
+    );
+    for id in &ids {
+        client
+            .request_ok(
+                "endpoint.update_direction",
+                json!({"endpoint_id": id, "direction":"recvonly"}),
+            )
+            .await;
+    }
+    // Even after activation, microphones cannot reach any other recipient.
+    for phone in &mut phones {
+        phone.send_pcmu(&[0x17; 160]).await;
+    }
+    tokio::time::sleep(timing::scaled_ms(100)).await;
+    assert!(
+        phones.iter().all(|p| p.received_count() == 0),
+        "microphone was redistributed"
+    );
+    client
+        .request_ok("endpoint.file.resume", json!({"endpoint_id": file_id}))
+        .await;
+    client
+        .recv_event_type("endpoint.file.started", timing::scaled_ms(5000))
+        .await
+        .unwrap();
+    tokio::time::sleep(timing::scaled_ms(250)).await;
+    let first = phones[0].all_received_raw().await;
+    assert!(!first.is_empty());
+    for phone in &phones {
+        let packets = phone.all_received_raw().await;
+        assert!(
+            !packets.is_empty(),
+            "recipient missed the announcement prefix"
+        );
+        assert_eq!(
+            &packets[0][12..],
+            &first[0][12..],
+            "recipients started at different positions"
+        );
+    }
+    client
+        .request_ok("endpoint.remove", json!({"endpoint_id": ids[0]}))
+        .await;
+    let before = phones[1].received_count();
+    tokio::time::sleep(timing::scaled_ms(200)).await;
+    assert!(
+        phones[1].received_count() > before,
+        "departing phone stopped group playback"
+    );
+    client.request_ok("session.destroy", json!({})).await;
+}

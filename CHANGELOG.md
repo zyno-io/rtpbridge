@@ -4,6 +4,12 @@ Notable changes to rtpbridge are documented here. Changes under **Unreleased** h
 
 ## Unreleased
 
+### Added
+
+- Atomic paused file preparation with `start_paused` and `endpoint.file.ready`, advertised by `prepared_file_playback`.
+- Configured endpoint capacity in `server.info`. The default grows to 36 slots, enough for 35 announcement phones and one file; `transcode_cache_size` must cover that limit.
+- Receive-only and inactive plain RTP peers do not trigger microphone-silence watchdog events.
+
 ### Fixed
 
 - Default `rtp_source_networks` to `["*"]` so direct RTP clients behind arbitrary NATs can establish their first media tuple. The first valid RTP or RTCP packet now locks the exact tuple immediately for both plain RTP and SRTP; later tuple changes require an accepted SDP renegotiation or direction reset.

@@ -135,8 +135,8 @@ routing from OS/network egress problems.
 If sessions or endpoints fail to create, verify your limits:
 
 ```toml
-max_sessions = 10000               # 0 = unlimited
-max_endpoints_per_session = 20     # 0 = unlimited
+max_sessions = 10000               # 1..65536
+max_endpoints_per_session = 36     # 1..128, includes file sources
 max_recordings_per_session = 100
 ```
 

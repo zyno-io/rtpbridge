@@ -310,7 +310,7 @@ impl Default for Config {
             file_download_origins: Vec::new(),
             file_download_networks: Vec::new(),
             max_sessions: 10000,
-            max_endpoints_per_session: 20,
+            max_endpoints_per_session: 36,
             max_recordings_per_session: 100,
             recording_flush_timeout_secs: 10,
             ws_max_message_size_kb: 256,
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(config.cache_dir, PathBuf::from("/tmp/rtpbridge-cache"));
         assert_eq!(config.cache_cleanup_interval_secs, 300);
         assert_eq!(config.max_sessions, 10000);
-        assert_eq!(config.max_endpoints_per_session, 20);
+        assert_eq!(config.max_endpoints_per_session, 36);
     }
 
     #[test]
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(config.max_sessions, 500);
         assert_eq!(config.rtp_source_networks, default_rtp_source_networks());
         // Unset fields should use defaults
-        assert_eq!(config.max_endpoints_per_session, 20);
+        assert_eq!(config.max_endpoints_per_session, 36);
         assert_eq!(config.cache_cleanup_interval_secs, 300);
     }
 

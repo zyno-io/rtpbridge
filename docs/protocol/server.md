@@ -32,4 +32,4 @@ report `canary-Y.Md.Hmm` from the commit timestamp in UTC.
 answer acceptance, and re-INVITE commands. Require this capability before using
 `symmetric_rtp: false`; older servers may ignore unknown parameters.
 
-`server.info.max_endpoints_per_session` reports the configured per-session endpoint budget. Capabilities `prepared_file_playback` and `recording_source_sets` advertise atomic paused file preparation and explicit recording source filters. The budget counts every endpoint, including files and tones.
+`server.info.max_endpoints_per_session` reports the configured per-session endpoint budget. Capability `prepared_file_playback` advertises atomic paused file preparation. The budget counts every endpoint, including files and tones.

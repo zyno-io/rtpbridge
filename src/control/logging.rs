@@ -436,7 +436,7 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         | "fax_detect.stop" => &["endpoint_id"],
         "endpoint.dtmf.inject" => &["endpoint_id", "digit", "duration_ms", "volume"],
         "endpoint.dtmf.set_sensitive" => &["endpoint_id", "enabled"],
-        "recording.start" => &["endpoint_id", "endpoint_ids", "file_path"],
+        "recording.start" => &["endpoint_id", "file_path"],
         "recording.stop" => &["recording_id"],
         "vad.start" => &["endpoint_id", "silence_interval_ms", "speech_threshold"],
         "endpoint.create_with_file" => &[

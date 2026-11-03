@@ -422,7 +422,6 @@ fn handle_server_info(id: String, manager: &Arc<SessionManager>) -> Response {
                 "source_codec_negotiation",
                 "trusted_rtp_peer",
                 "prepared_file_playback",
-                "recording_source_sets",
             ],
         },
     )
@@ -977,20 +976,6 @@ async fn handle_recording_start(
         Err(e) => return Response::err(id, "INVALID_PARAMS", e.to_string()),
     };
 
-    if let Some(ids) = &params.endpoint_ids {
-        let unique: std::collections::HashSet<_> = ids.iter().collect();
-        if params.endpoint_id.is_some()
-            || ids.is_empty()
-            || ids.len() > 128
-            || unique.len() != ids.len()
-        {
-            return Response::err(
-                id,
-                "INVALID_PARAMS",
-                "endpoint_ids must be 1..128 distinct IDs and cannot accompany endpoint_id",
-            );
-        }
-    }
     let validated = match validate_recording_path(&params.file_path, manager.recording_dir()) {
         Ok(p) => p,
         Err(msg) => return Response::err(id, "INVALID_PARAMS", msg),
@@ -1002,7 +987,6 @@ async fn handle_recording_start(
         SessionCommand::RecordingStart {
             reply: reply_tx,
             endpoint_id: params.endpoint_id,
-            endpoint_ids: params.endpoint_ids,
             recording_base: validated.base,
             recording_relative: validated.relative,
             file_path: validated.resolved,

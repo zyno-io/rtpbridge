@@ -144,7 +144,6 @@ pub enum SessionCommand {
     RecordingStart {
         reply: oneshot::Sender<anyhow::Result<(RecordingId, u64)>>,
         endpoint_id: Option<EndpointId>,
-        endpoint_ids: Option<Vec<EndpointId>>,
         recording_base: PathBuf,
         recording_relative: PathBuf,
         file_path: PathBuf,
@@ -152,7 +151,6 @@ pub enum SessionCommand {
     RecordingPrepared {
         reply: oneshot::Sender<anyhow::Result<(RecordingId, u64)>>,
         endpoint_id: Option<EndpointId>,
-        endpoint_ids: Option<Vec<EndpointId>>,
         prepared: anyhow::Result<crate::recording::recorder::PreparedRecording>,
     },
     RecordingStop {
@@ -632,17 +630,12 @@ impl SessionState {
             SessionCommand::RecordingStart {
                 reply,
                 endpoint_id,
-                endpoint_ids,
                 recording_base,
                 recording_relative,
                 file_path,
             } => {
                 let completion = self.cmd_tx.clone().try_reserve_owned();
-                if endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id))
-                    || endpoint_ids
-                        .as_ref()
-                        .is_some_and(|ids| ids.iter().any(|id| !self.endpoints.contains_key(id)))
-                {
+                if endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id)) {
                     let _ = reply.send(Err(anyhow::anyhow!("Endpoint not found")));
                 } else if let Ok(completion) = completion {
                     match self.recording_mgr.begin_start() {
@@ -666,7 +659,6 @@ impl SessionState {
                                 completion.send(SessionCommand::RecordingPrepared {
                                     reply,
                                     endpoint_id,
-                                    endpoint_ids,
                                     prepared,
                                 });
                             });
@@ -679,7 +671,6 @@ impl SessionState {
             SessionCommand::RecordingPrepared {
                 reply,
                 endpoint_id,
-                endpoint_ids,
                 prepared,
             } => {
                 // Seed descriptors for already-negotiated endpoints so the new
@@ -706,9 +697,6 @@ impl SessionState {
 
                 let prepared = if reply.is_closed()
                     || endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id))
-                    || endpoint_ids
-                        .as_ref()
-                        .is_some_and(|ids| ids.iter().any(|id| !self.endpoints.contains_key(id)))
                 {
                     Err(anyhow::anyhow!(
                         "recording request or endpoint ended during initialization"
@@ -716,9 +704,7 @@ impl SessionState {
                 } else {
                     prepared
                 };
-                let result =
-                    self.recording_mgr
-                        .complete_start_scoped(endpoint_id, endpoint_ids, prepared);
+                let result = self.recording_mgr.complete_start(endpoint_id, prepared);
                 if result.is_ok() {
                     self.metrics.recordings_active.inc();
                 }

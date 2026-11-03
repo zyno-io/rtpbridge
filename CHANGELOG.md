@@ -7,7 +7,6 @@ Notable changes to rtpbridge are documented here. Changes under **Unreleased** h
 ### Added
 
 - Atomic paused file preparation with `start_paused` and `endpoint.file.ready`, advertised by `prepared_file_playback`.
-- Explicit `recording.start.endpoint_ids` source sets, advertised by `recording_source_sets`, for isolated per-recipient recordings in shared playback sessions.
 - Configured endpoint capacity in `server.info`. The default grows to 36 slots, enough for 35 announcement phones and one file; `transcode_cache_size` must cover that limit.
 - Receive-only and inactive plain RTP peers do not trigger microphone-silence watchdog events.
 

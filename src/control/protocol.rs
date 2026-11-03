@@ -459,7 +459,6 @@ fn default_dtmf_volume() -> u8 {
 #[derive(Debug, Deserialize)]
 pub struct RecordingStartParams {
     pub endpoint_id: Option<EndpointId>,
-    pub endpoint_ids: Option<Vec<EndpointId>>,
     pub file_path: String,
 }
 

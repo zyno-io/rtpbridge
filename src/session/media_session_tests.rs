@@ -1186,6 +1186,7 @@ async fn test_create_with_file_passes_cache_params() {
                 cache_key: None,
                 timeout_ms: 15000,
                 shared: false,
+                start_paused: false,
                 headers: None,
                 gain_db: 0.0,
             },

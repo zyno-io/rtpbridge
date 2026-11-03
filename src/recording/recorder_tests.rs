@@ -946,3 +946,32 @@ async fn test_start_recording_readonly_dir() {
     std::fs::set_permissions(&dir, perms).unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn announcement_recording_source_set_isolates_other_phones() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = EndpointId::new_v4();
+    let phone = EndpointId::new_v4();
+    let other_phone = EndpointId::new_v4();
+    let path = dir.path().join("scoped.pcap");
+    let mut manager = RecordingManager::new();
+    manager.begin_start().unwrap();
+    let prepared = super::prepare(dir.path().to_path_buf(), "scoped.pcap".into(), path).await;
+    let id = manager
+        .complete_start_scoped(None, Some(vec![file, phone]), prepared)
+        .unwrap();
+    manager.record_packet(&file, &[1; 20]);
+    manager.record_packet(&phone, &[2; 20]);
+    manager.record_packet(&other_phone, &[3; 20]);
+    let stopped = manager.stop(&id).unwrap();
+    assert_eq!(
+        stopped.2, 2,
+        "only the file and this phone may enter the recording"
+    );
+    assert!(
+        manager
+            .endpoint_recordings
+            .values()
+            .all(|ids| !ids.contains(&id))
+    );
+}

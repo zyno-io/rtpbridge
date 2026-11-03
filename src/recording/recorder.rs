@@ -57,7 +57,8 @@ pub struct RecordingManager {
 
 struct Recording {
     pub id: RecordingId,
-    pub endpoint_id: Option<EndpointId>, // None = all legs
+    pub endpoint_id: Option<EndpointId>, // None with no endpoint_ids = all legs
+    pub endpoint_ids: Option<Vec<EndpointId>>,
     pub file_path: String,
     pub started_at: Instant,
     pub packet_count: u64,
@@ -223,6 +224,15 @@ impl RecordingManager {
         endpoint_id: Option<EndpointId>,
         prepared: anyhow::Result<PreparedRecording>,
     ) -> anyhow::Result<RecordingId> {
+        self.complete_start_scoped(endpoint_id, None, prepared)
+    }
+
+    pub fn complete_start_scoped(
+        &mut self,
+        endpoint_id: Option<EndpointId>,
+        endpoint_ids: Option<Vec<EndpointId>>,
+        prepared: anyhow::Result<PreparedRecording>,
+    ) -> anyhow::Result<RecordingId> {
         self.pending_starts = self.pending_starts.saturating_sub(1);
         let prepared = prepared?;
         let id = RecordingId::new_v4();
@@ -243,6 +253,7 @@ impl RecordingManager {
         let recording = Recording {
             id,
             endpoint_id,
+            endpoint_ids: endpoint_ids.clone(),
             file_path,
             started_at: Instant::now(),
             packet_count: 0,
@@ -256,7 +267,10 @@ impl RecordingManager {
         self.recordings.insert(id, recording);
 
         // Track endpoint → recording mapping
-        if let Some(eid) = endpoint_id {
+        for eid in endpoint_id
+            .into_iter()
+            .chain(endpoint_ids.iter().flatten().copied())
+        {
             self.endpoint_recordings.entry(eid).or_default().push(id);
         }
 
@@ -265,7 +279,12 @@ impl RecordingManager {
         let to_replay: Vec<(EndpointId, u64, Vec<u8>, SocketAddr, SocketAddr)> = self
             .latest_descriptors
             .iter()
-            .filter(|(eid, _)| endpoint_id.is_none_or(|e| e == **eid))
+            .filter(|(eid, _)| {
+                endpoint_ids.as_ref().map_or_else(
+                    || endpoint_id.is_none_or(|e| e == **eid),
+                    |ids| ids.contains(eid),
+                )
+            })
             .map(|(eid, d)| (*eid, d.version, d.payload.clone(), d.src, d.dst))
             .collect();
         if let Some(rec) = self.recordings.get_mut(&id) {
@@ -296,10 +315,14 @@ impl RecordingManager {
             .ok_or_else(|| anyhow::anyhow!("Recording not found"))?;
 
         // Remove from endpoint tracking
-        if let Some(eid) = recording.endpoint_id
-            && let Some(recs) = self.endpoint_recordings.get_mut(&eid)
+        for eid in recording
+            .endpoint_id
+            .into_iter()
+            .chain(recording.endpoint_ids.iter().flatten().copied())
         {
-            recs.retain(|id| id != recording_id);
+            if let Some(recs) = self.endpoint_recordings.get_mut(&eid) {
+                recs.retain(|id| id != recording_id);
+            }
         }
 
         // Drop sender to signal the task to drain remaining packets and finish.
@@ -475,7 +498,7 @@ impl RecordingManager {
             targets.extend(ids.iter().copied());
         }
         for (id, rec) in self.recordings.iter() {
-            if rec.endpoint_id.is_none() {
+            if rec.endpoint_id.is_none() && rec.endpoint_ids.is_none() {
                 targets.push(*id);
             }
         }

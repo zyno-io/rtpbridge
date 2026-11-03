@@ -91,6 +91,10 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+    pub fn max_endpoints_per_session(&self) -> usize {
+        self.max_endpoints_per_session
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         shutdown: ShutdownCoordinator,

@@ -64,7 +64,7 @@ recording_dir = "/var/lib/rtpbridge/recordings"
 
 # Resource limits
 max_sessions = 10000
-max_endpoints_per_session = 20
+max_endpoints_per_session = 36
 
 # Maximum concurrent PCAP recordings per session
 max_recordings_per_session = 100
@@ -336,7 +336,7 @@ All configuration options with their types, defaults, and descriptions. All chan
 | `cache_cleanup_interval_secs` | `u64` | `300` | Interval for cache cleanup of expired entries |
 | `max_concurrent_downloads` | `usize` | `16` | Maximum concurrent HTTP downloads for URL file playback (1..256) |
 | `max_sessions` | `usize` | `10000` | Maximum concurrent sessions (1..65536) |
-| `max_endpoints_per_session` | `usize` | `20` | Maximum endpoints per session (1..128) |
+| `max_endpoints_per_session` | `usize` | `36` | Maximum endpoints per session (1..128) |
 | `max_recordings_per_session` | `usize` | `100` | Maximum concurrent recordings per session |
 | `recording_flush_timeout_secs` | `u64` | `10` | Seconds to wait for recording tasks to flush on stop |
 | `ws_max_message_size_kb` | `usize` | `256` | Maximum WebSocket message/frame size in KB |

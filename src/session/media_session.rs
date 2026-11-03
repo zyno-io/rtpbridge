@@ -144,6 +144,7 @@ pub enum SessionCommand {
     RecordingStart {
         reply: oneshot::Sender<anyhow::Result<(RecordingId, u64)>>,
         endpoint_id: Option<EndpointId>,
+        endpoint_ids: Option<Vec<EndpointId>>,
         recording_base: PathBuf,
         recording_relative: PathBuf,
         file_path: PathBuf,
@@ -151,6 +152,7 @@ pub enum SessionCommand {
     RecordingPrepared {
         reply: oneshot::Sender<anyhow::Result<(RecordingId, u64)>>,
         endpoint_id: Option<EndpointId>,
+        endpoint_ids: Option<Vec<EndpointId>>,
         prepared: anyhow::Result<crate::recording::recorder::PreparedRecording>,
     },
     RecordingStop {
@@ -184,6 +186,7 @@ pub enum SessionCommand {
         cache_key: Option<String>,
         timeout_ms: u32,
         shared: bool,
+        start_paused: bool,
         headers: Option<std::collections::HashMap<String, String>>,
         gain_db: f32,
     },
@@ -384,6 +387,7 @@ const CRITICAL_EVENTS: &[&str] = &[
     "endpoint.state_changed",
     "endpoint.ice_state_changed",
     "recording.stopped",
+    "endpoint.file.ready",
     "endpoint.file.started",
     "endpoint.file.finished",
     "endpoint.ws.connected",
@@ -628,12 +632,17 @@ impl SessionState {
             SessionCommand::RecordingStart {
                 reply,
                 endpoint_id,
+                endpoint_ids,
                 recording_base,
                 recording_relative,
                 file_path,
             } => {
                 let completion = self.cmd_tx.clone().try_reserve_owned();
-                if endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id)) {
+                if endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id))
+                    || endpoint_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.iter().any(|id| !self.endpoints.contains_key(id)))
+                {
                     let _ = reply.send(Err(anyhow::anyhow!("Endpoint not found")));
                 } else if let Ok(completion) = completion {
                     match self.recording_mgr.begin_start() {
@@ -657,6 +666,7 @@ impl SessionState {
                                 completion.send(SessionCommand::RecordingPrepared {
                                     reply,
                                     endpoint_id,
+                                    endpoint_ids,
                                     prepared,
                                 });
                             });
@@ -669,6 +679,7 @@ impl SessionState {
             SessionCommand::RecordingPrepared {
                 reply,
                 endpoint_id,
+                endpoint_ids,
                 prepared,
             } => {
                 // Seed descriptors for already-negotiated endpoints so the new
@@ -695,6 +706,9 @@ impl SessionState {
 
                 let prepared = if reply.is_closed()
                     || endpoint_id.is_some_and(|id| !self.endpoints.contains_key(&id))
+                    || endpoint_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.iter().any(|id| !self.endpoints.contains_key(id)))
                 {
                     Err(anyhow::anyhow!(
                         "recording request or endpoint ended during initialization"
@@ -702,7 +716,9 @@ impl SessionState {
                 } else {
                     prepared
                 };
-                let result = self.recording_mgr.complete_start(endpoint_id, prepared);
+                let result =
+                    self.recording_mgr
+                        .complete_start_scoped(endpoint_id, endpoint_ids, prepared);
                 if result.is_ok() {
                     self.metrics.recordings_active.inc();
                 }
@@ -757,6 +773,7 @@ impl SessionState {
                 cache_key,
                 timeout_ms,
                 shared,
+                start_paused,
                 headers,
                 gain_db,
             } => {
@@ -776,7 +793,8 @@ impl SessionState {
                         }
                     };
                     let id = EndpointId::new_v4();
-                    let endpoint = FileEndpoint::new_buffering(id, gain_db);
+                    let mut endpoint = FileEndpoint::new_buffering(id, gain_db);
+                    endpoint.paused = start_paused;
                     let cancel = endpoint.download_cancel.clone();
                     self.endpoints
                         .insert(id, Endpoint::File(Box::new(endpoint)));
@@ -810,6 +828,7 @@ impl SessionState {
                         cache_key,
                         timeout_ms,
                         shared,
+                        start_paused,
                         headers,
                         gain_db,
                     )
@@ -1491,6 +1510,7 @@ impl SessionState {
         cache_key: Option<String>,
         timeout_ms: u32,
         shared: bool,
+        start_paused: bool,
         headers: Option<std::collections::HashMap<String, String>>,
         gain_db: f32,
     ) -> anyhow::Result<EndpointId> {
@@ -1518,6 +1538,7 @@ impl SessionState {
             )?;
             let mut ep = FileEndpoint::new_buffering(id, gain_db);
             ep.shared = shared;
+            ep.paused = start_paused;
             let cancel = ep.download_cancel.clone();
             self.endpoints.insert(id, Endpoint::File(Box::new(ep)));
             self.rebuild_routing();
@@ -2337,7 +2358,12 @@ impl SessionState {
             result
         };
         let init_err = match result {
-            Ok(endpoint) if self.endpoints.contains_key(&endpoint_id) => {
+            Ok(mut endpoint) if self.endpoints.contains_key(&endpoint_id) => {
+                let paused = matches!(self.endpoints.get(&endpoint_id), Some(Endpoint::File(old)) if old.paused);
+                if paused {
+                    endpoint.pause().expect("newly initialized file is playing");
+                }
+                let new_state = endpoint.state;
                 self.endpoints.insert(endpoint_id, Endpoint::File(endpoint));
                 self.rebuild_routing();
                 if let Some(reply) = reply {
@@ -2348,9 +2374,10 @@ impl SessionState {
                     EndpointStateChangedData {
                         endpoint_id,
                         old_state: EndpointState::Buffering,
-                        new_state: EndpointState::Playing,
+                        new_state,
                     },
                 );
+                self.send_event("endpoint.file.ready", serde_json::json!({"endpoint_id": endpoint_id, "ready_at_epoch_ms": epoch_ms()}));
                 None
             }
             Ok(_) => {
@@ -2462,6 +2489,9 @@ impl SessionState {
             None => return Err(anyhow::anyhow!("Endpoint not found")),
         };
         if let Some((old_state, new_state)) = state_change {
+            if let Some(clock) = self.file_rtp_states.get_mut(&endpoint_id) {
+                clock.last_poll = Instant::now() - Duration::from_millis(20);
+            }
             info!(
                 session_id = %self.session_id,
                 endpoint_id = %endpoint_id,
@@ -4624,6 +4654,16 @@ fn check_media_timeouts(
             continue;
         }
         let eid = ep.id();
+        // A receive-only/isolated RTP peer is not required to send microphone audio.
+        if matches!(ep, Endpoint::Rtp(_))
+            && matches!(
+                ep.direction(),
+                EndpointDirection::RecvOnly | EndpointDirection::Inactive
+            )
+        {
+            emitted.remove(&eid);
+            continue;
+        }
         // A WebRTC endpoint with an in-flight (re)negotiation (e.g. an ICE
         // restart) is briefly without inbound media by design, while its
         // top-level state stays `Connected`. Don't reap it on the media-timeout

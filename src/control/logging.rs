@@ -436,12 +436,13 @@ fn request_fields(method: &str) -> &'static [&'static str] {
         | "fax_detect.stop" => &["endpoint_id"],
         "endpoint.dtmf.inject" => &["endpoint_id", "digit", "duration_ms", "volume"],
         "endpoint.dtmf.set_sensitive" => &["endpoint_id", "enabled"],
-        "recording.start" => &["endpoint_id", "file_path"],
+        "recording.start" => &["endpoint_id", "endpoint_ids", "file_path"],
         "recording.stop" => &["recording_id"],
         "vad.start" => &["endpoint_id", "silence_interval_ms", "speech_threshold"],
         "endpoint.create_with_file" => &[
             "source",
             "start_ms",
+            "start_paused",
             "loop_count",
             "cache_ttl_secs",
             "shared",
@@ -484,7 +485,13 @@ fn response_fields(method: &str) -> &'static [&'static str] {
             "fax_detect_active",
         ],
         "session.list" => &["sessions"],
-        "server.info" => &["hostname", "version", "media_ip", "capabilities"],
+        "server.info" => &[
+            "hostname",
+            "version",
+            "media_ip",
+            "capabilities",
+            "max_endpoints_per_session",
+        ],
         "session.timeline.mark" => &["marked_at_epoch_ms"],
         "endpoint.create_from_offer"
         | "endpoint.webrtc.create_from_offer"

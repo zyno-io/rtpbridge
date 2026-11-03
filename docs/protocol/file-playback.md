@@ -30,6 +30,7 @@ Create a send-only endpoint that plays audio from a local file or URL.
 | `cache_ttl_secs` | u32 | `300` | For URLs: cache lifetime in seconds. `0` = delete after use |
 | `cache_key` | string or null | `null` | Optional logical cache identity for URL sources. When set, it replaces the source URL portion of the cache key; request headers remain included. It is local to rtpbridge and is never sent in the download request. Reuse it only for immutable bytes; change it when the media changes. |
 | `shared` | bool | `false` | Share decode pipeline across sessions |
+| `start_paused` | bool | `false` | Prepare at `start_ms` without routing audio. Requires `shared=false`. Wait for `endpoint.file.ready`, then resume explicitly. |
 | `timeout_ms` | u32 | `10000` | Timeout per active download attempt (URL sources only; ignored for local files). Timed-out attempts retry indefinitely with a 1-second delay. Queue time is excluded. Min: 1, max: 60000 |
 | `headers` | object or null | `null` | Optional HTTP headers for URL sources. Header values are included in the cache key so authenticated URLs do not share cached content across different headers |
 | `gain_db` | number | `0.0` | Playback gain in decibels; negative values attenuate, positive values amplify |
@@ -99,3 +100,7 @@ Emitted when playback completes (all loops done) or encounters an error.
 
 `reason` is `"completed"` or `"error"`. If `"error"`, the `error` field contains the message.
 `finished_at_epoch_ms` uses the same media-host epoch clock as the start event and recording PCAPs.
+
+## Prepared playback
+
+`server.info` advertises `prepared_file_playback` when atomic `start_paused` is supported. The paused flag survives download and decoder initialization. `endpoint.file.ready` contains `endpoint_id` and `ready_at_epoch_ms`; it proves decoder initialization, not routed media. `endpoint.file.started` remains the authoritative first-packet boundary. A prepared endpoint emits no media until resume, and resuming resets its pacing clock without discarding opening frames. Removal during preparation fences late completion and releases the download lease. The caller owns its overall preparation deadline, including queued/retried downloads.

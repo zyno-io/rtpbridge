@@ -417,7 +417,13 @@ fn handle_server_info(id: String, manager: &Arc<SessionManager>) -> Response {
             hostname: server_hostname(),
             version: crate::version::BUILD_VERSION,
             media_ip: manager.media_ips(),
-            capabilities: vec!["source_codec_negotiation", "trusted_rtp_peer"],
+            max_endpoints_per_session: manager.max_endpoints_per_session(),
+            capabilities: vec![
+                "source_codec_negotiation",
+                "trusted_rtp_peer",
+                "prepared_file_playback",
+                "recording_source_sets",
+            ],
         },
     )
 }
@@ -971,6 +977,20 @@ async fn handle_recording_start(
         Err(e) => return Response::err(id, "INVALID_PARAMS", e.to_string()),
     };
 
+    if let Some(ids) = &params.endpoint_ids {
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        if params.endpoint_id.is_some()
+            || ids.is_empty()
+            || ids.len() > 128
+            || unique.len() != ids.len()
+        {
+            return Response::err(
+                id,
+                "INVALID_PARAMS",
+                "endpoint_ids must be 1..128 distinct IDs and cannot accompany endpoint_id",
+            );
+        }
+    }
     let validated = match validate_recording_path(&params.file_path, manager.recording_dir()) {
         Ok(p) => p,
         Err(msg) => return Response::err(id, "INVALID_PARAMS", msg),
@@ -982,6 +1002,7 @@ async fn handle_recording_start(
         SessionCommand::RecordingStart {
             reply: reply_tx,
             endpoint_id: params.endpoint_id,
+            endpoint_ids: params.endpoint_ids,
             recording_base: validated.base,
             recording_relative: validated.relative,
             file_path: validated.resolved,
@@ -1202,6 +1223,9 @@ async fn handle_create_with_file(
         Err(e) => return Response::err(id, "INVALID_PARAMS", e.to_string()),
     };
 
+    if params.start_paused && params.shared {
+        return Response::err(id, "INVALID_PARAMS", "start_paused requires shared=false");
+    }
     if params.timeout_ms == 0 {
         return Response::err(id, "INVALID_PARAMS", "timeout_ms must be > 0");
     }
@@ -1230,6 +1254,7 @@ async fn handle_create_with_file(
             cache_key: params.cache_key,
             timeout_ms: params.timeout_ms,
             shared: params.shared,
+            start_paused: params.start_paused,
             headers: params.headers,
             gain_db: params.gain_db,
         },

@@ -1120,9 +1120,7 @@ impl RtpEndpoint {
 
         // Update remote address
         self.remote_rtp_addr = parsed.remote_addr;
-        if parsed.rtcp_mux {
-            self.rtcp_mux = true;
-        }
+        self.rtcp_mux = parsed.rtcp_mux;
         if let Some(addr) = parsed.remote_addr {
             if self.rtcp_mux {
                 self.remote_rtcp_addr = Some(addr);

@@ -297,7 +297,7 @@ async fn test_from_offer_with_rtcp_mux_sets_same_port() {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
 
     let sdp = make_sdp_with_mux(20000, true);
-    let (ep, _answer) = RtpEndpoint::from_offer(
+    let (ep, answer) = RtpEndpoint::from_offer(
         EndpointId::new_v4(),
         EndpointDirection::SendRecv,
         &sdp,
@@ -308,6 +308,7 @@ async fn test_from_offer_with_rtcp_mux_sets_same_port() {
     .unwrap();
 
     assert!(ep.rtcp_mux);
+    assert!(sdp::parse_sdp(&answer).rtcp_mux);
     assert_eq!(
         ep.remote_rtp_addr.unwrap().port(),
         ep.remote_rtcp_addr.unwrap().port(),
@@ -324,7 +325,7 @@ async fn test_from_offer_without_rtcp_mux_uses_port_plus_one() {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
 
     let sdp = make_sdp_with_mux(20000, false);
-    let (ep, _answer) = RtpEndpoint::from_offer(
+    let (ep, answer) = RtpEndpoint::from_offer(
         EndpointId::new_v4(),
         EndpointDirection::SendRecv,
         &sdp,
@@ -335,12 +336,42 @@ async fn test_from_offer_without_rtcp_mux_uses_port_plus_one() {
     .unwrap();
 
     assert!(!ep.rtcp_mux);
+    assert!(!sdp::parse_sdp(&answer).rtcp_mux);
     assert_eq!(ep.remote_rtp_addr.unwrap().port(), 20000);
     assert_eq!(
         ep.remote_rtcp_addr.unwrap().port(),
         20001,
         "without rtcp-mux, RTCP port should be RTP port + 1"
     );
+}
+
+#[tokio::test]
+async fn reinvite_answer_negotiates_rtcp_mux_from_each_offer() {
+    let pool = crate::net::socket_pool::SocketPool::new("127.0.0.1".parse().unwrap(), 51300, 51400)
+        .unwrap();
+    let pair = pool.allocate_pair().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let (mut endpoint, _) = RtpEndpoint::from_offer(
+        EndpointId::new_v4(),
+        EndpointDirection::SendRecv,
+        &make_sdp_with_mux(20000, true),
+        pair,
+        "127.0.0.1".parse().unwrap(),
+        tx,
+    )
+    .unwrap();
+
+    for mux in [false, true, false] {
+        let answer = endpoint
+            .update_remote_sdp(&make_sdp_with_mux(21000, mux))
+            .unwrap();
+        assert_eq!(sdp::parse_sdp(&answer).rtcp_mux, mux);
+        assert_eq!(endpoint.rtcp_mux, mux);
+        assert_eq!(
+            endpoint.remote_rtcp_addr.unwrap().port(),
+            if mux { 21000 } else { 21001 }
+        );
+    }
 }
 
 #[tokio::test]

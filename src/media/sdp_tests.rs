@@ -706,6 +706,35 @@ fn test_secure_first_offer_rejects_plain_alternative() {
 }
 
 #[test]
+fn test_rtcp_mux_answer_uses_only_selected_audio_section() {
+    let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    for (other_mux, selected_mux) in [(true, false), (false, true)] {
+        let offer = format!(
+            "v=0\r\no=- 603 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\n\
+             m=audio 30002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n{}\
+             m=audio 30000 RTP/SAVP 9 101\r\na=rtpmap:9 G722/8000\r\n\
+             a=rtpmap:101 telephone-event/8000\r\n\
+             a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n{}",
+            if other_mux { "a=rtcp-mux\r\n" } else { "" },
+            if selected_mux { "a=rtcp-mux\r\n" } else { "" },
+        );
+        let parsed = parse_sdp(&offer);
+        parsed.validate_plain_offer().unwrap();
+        assert_eq!(parsed.selected_audio_section, Some(1));
+        let answer = generate_sdp_answer_for_offer(
+            local,
+            40000,
+            &[&CODEC_G722, &CODEC_TELEPHONE_EVENT],
+            parsed.crypto.as_ref(),
+            603,
+            &parsed,
+        )
+        .unwrap();
+        assert_eq!(parse_sdp(&answer).rtcp_mux, selected_mux);
+    }
+}
+
+#[test]
 fn test_invalid_secure_alternative_does_not_downgrade_to_plain_rtp() {
     let offer = "v=0\r\n\
         o=- 603 1 IN IP4 10.0.0.1\r\n\

@@ -724,7 +724,7 @@ pub fn generate_sdp_answer_for_offer(
         crypto,
         session_id,
         false,
-        Some((&offer.media_sections, selected)),
+        Some((&offer.media_sections, selected, offer.rtcp_mux)),
     ))
 }
 
@@ -735,12 +735,12 @@ fn generate_sdp(
     crypto: Option<&SdpCrypto>,
     session_id: u64,
     use_rtp_avp_profile: bool,
-    answer_sections: Option<(&[SdpMediaSection], usize)>,
+    answer_sections: Option<(&[SdpMediaSection], usize, bool)>,
 ) -> String {
     let ip = local_addr.ip();
     let ip_ver = if ip.is_ipv4() { "IP4" } else { "IP6" };
     let proto = match answer_sections {
-        Some((sections, selected)) => sections[selected].protocol.as_str(),
+        Some((sections, selected, _)) => sections[selected].protocol.as_str(),
         None if crypto.is_some() && !use_rtp_avp_profile => "RTP/SAVP",
         None => "RTP/AVP",
     };
@@ -804,10 +804,12 @@ fn generate_sdp(
     }
 
     media_sdp.push_str("a=sendrecv\r\n");
-    media_sdp.push_str("a=rtcp-mux\r\n");
+    if answer_sections.is_none_or(|(_, _, rtcp_mux)| rtcp_mux) {
+        media_sdp.push_str("a=rtcp-mux\r\n");
+    }
     media_sdp.push_str("a=ptime:20\r\na=maxptime:20\r\n");
 
-    if let Some((sections, selected)) = answer_sections {
+    if let Some((sections, selected, _)) = answer_sections {
         for (index, section) in sections.iter().enumerate() {
             if index == selected {
                 sdp.push_str(&media_sdp);

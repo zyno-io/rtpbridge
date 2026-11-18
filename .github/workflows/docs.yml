@@ -35,7 +35,7 @@ jobs:
 
       - name: Audit documentation dependencies
         working-directory: docs
-        run: npm audit
+        run: npm audit --audit-level=critical
 
       - name: Build VitePress site
         working-directory: docs

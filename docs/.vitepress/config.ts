@@ -5,6 +5,9 @@ const siteDescription = 'RTP media routing server in Rust'
 const siteUrl = 'https://zyno-io.github.io/rtpbridge/'
 const ogImage = `${siteUrl}og-image.png`
 
+// Working notes kept out of search engines; still published and linkable.
+const noindexPaths = [/^plans\//, /^incident-research\//, /^security-performance-remediation-/]
+
 export default defineConfig({
   title: siteTitle,
   description: siteDescription,
@@ -39,6 +42,9 @@ export default defineConfig({
       ['meta', { name: 'twitter:description', content: description }],
       ['link', { rel: 'canonical', href: url }]
     )
+    if (noindexPaths.some((re) => re.test(pageData.relativePath))) {
+      pageData.frontmatter.head.push(['meta', { name: 'robots', content: 'noindex' }])
+    }
   },
   themeConfig: {
     nav: [

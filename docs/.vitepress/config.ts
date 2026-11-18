@@ -1,9 +1,41 @@
 import { defineConfig } from 'vitepress'
 
+const siteTitle = 'rtpbridge'
+const siteDescription = 'RTP media routing server in Rust'
+const siteUrl = 'https://zyno-io.github.io/rtpbridge/'
+const ogImage = `${siteUrl}og-image.png`
+
 export default defineConfig({
-  title: 'rtpbridge',
-  description: 'RTP media routing server in Rust',
+  title: siteTitle,
+  description: siteDescription,
   base: '/rtpbridge/',
+  head: [
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: siteTitle }],
+    ['meta', { property: 'og:image', content: ogImage }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { property: 'og:image:alt', content: `${siteTitle} — ${siteDescription}` }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:image', content: ogImage }]
+  ],
+  transformPageData(pageData) {
+    const title = pageData.title ? `${pageData.title} | ${siteTitle}` : siteTitle
+    const description = pageData.description || siteDescription
+    const path = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, '$1')
+      .replace(/\.md$/, '.html')
+    const url = siteUrl + path
+    pageData.frontmatter.head ??= []
+    pageData.frontmatter.head.push(
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { name: 'twitter:title', content: title }],
+      ['meta', { name: 'twitter:description', content: description }],
+      ['link', { rel: 'canonical', href: url }]
+    )
+  },
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },

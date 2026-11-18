@@ -18,31 +18,22 @@ are expected to stay silent during a recurrence (§4 expectation note).
 
 ## Current status (2026-07-06)
 
-Status: **not root-cause closed, but no recurrence observed in recent production
-Grafana data**.
+Status: **not root-cause closed, but no recurrence observed in production
+metrics and logs since the supervision work shipped**.
 
-Production Mimir/Loki review on 2026-07-06:
+Across the four weeks reviewed (2026-06-08 → 2026-07-06):
 
-- `2026-06-22T21:33Z` → `2026-07-06T21:33Z`: no
-  `rtpbridge_webrtc_recv_task_start_timeout_total`,
-  `rtpbridge_webrtc_recv_task_dead_total`, or
-  `rtpbridge_webrtc_recv_overflow_total` increases on `rtpbridge-0/1/2`.
-  `rtpbridge_webrtc_recv_task_started_total` continued climbing normally on all
-  pods (~30k per pod), and packet routing remained healthy.
-- Same window had one `WebRTC negotiation stuck past watchdog threshold` log on
-  `rtpbridge-0` at `2026-07-03T14:10:20Z`. Zoom-in showed a single-session
-  failure, not this pod-wide wedge: the WebRTC endpoint reached `Connected`
-  twice, that session routed packets around 100 pps, the pod returned to zero
-  active sessions, and the same pod created new WebRTC endpoints and routed
-  ~40k packets in the following hour.
-- `2026-06-08T21:33Z` → `2026-06-22T21:33Z`: no recv-task supervision counter
-  increases, no recv overflow, no `webrtc_connecting_stuck` increments, and no
-  matching watchdog or recv-task liveness logs. Media timeouts existed but were
-  distributed across pods and did not match the pod-wide blackhole signature.
-- Exact 14 days before the July 3 warning
-  (`2026-06-19T14:10:20Z` → `2026-07-03T14:10:20Z`) also showed zero
-  recv-task supervision counter increases, zero recv overflow, zero
-  `webrtc_connecting_stuck` increases, and no matching Loki warning logs.
+- No `rtpbridge_webrtc_recv_task_start_timeout_total`,
+  `rtpbridge_webrtc_recv_task_dead_total`,
+  `rtpbridge_webrtc_recv_overflow_total`, or `webrtc_connecting_stuck`
+  increases on any pod. `rtpbridge_webrtc_recv_task_started_total` kept
+  climbing normally and packet routing stayed healthy.
+- One `WebRTC negotiation stuck past watchdog threshold` warning was a
+  single-session failure, not this pod-wide wedge: the endpoint reached
+  `Connected`, the session routed media, and the same pod kept creating
+  endpoints and routing normally afterwards.
+- Media timeouts were spread across pods and did not match the pod-wide
+  blackhole signature.
 
 Interpretation: keep this as an active incident-research/runbook document. The
 recent evidence supports "quiet since the supervision work," not "fixed." A true
@@ -54,11 +45,11 @@ follow-up that gives the readiness probe a direct media-path/self-probe signal.
 ## 1. How it presents
 
 - Users on calls routed to one pod: "dropped calls", "no audio then it hangs
-  up". Intermittent across the fleet because `rtpbridge-lb` spreads calls over
-  all pods — only the calls that land on the wedged pod fail (≈ `1/N`).
-- Client (softphone) logs: ICE → `failed`, *"no active candidate pair found"*,
+  up". Intermittent across the fleet because the load balancer spreads calls
+  over all pods — only the calls that land on the wedged pod fail (≈ `1/N`).
+- Client logs: ICE → `failed`, *"no active candidate pair found"*,
   slow/relayed-only candidate gathering, `cRequestIceRestart`, then teardown.
-- Bridge logs: SIP + SDP complete (INVITE→200→ACK, answer relayed, DTLS role
+- Signaling-controller logs: SIP + SDP complete (INVITE→200→ACK, answer relayed, DTLS role
   stored), then `endpoint.media_timeout`, zero packets.
 - rtpbridge (the wedged pod): `WebRTC negotiation stuck past watchdog threshold`,
   `endpoint media timeout duration_ms≈5000`, endpoints stuck `Connecting`.
@@ -70,8 +61,8 @@ follow-up that gives the readiness probe a direct media-path/self-probe signal.
 - Isolated to **one pod**: `rtpbridge_packets_routed_total` is ~flat for the bad
   pod while it still holds `rtpbridge_sessions_active` > 0; peers route media
   normally.
-- coturn on the **same pod/IP** answers STUN + TURN Allocate fine → not the node,
-  not the network, not coturn.
+- A TURN server (coturn) sharing the pod's IP answers STUN + TURN Allocate fine
+  → not the node, not the network, not the TURN server.
 
 ---
 
@@ -106,8 +97,8 @@ Also useful:
 
 ```bash
 # Control WS is cluster-internal; port-forward the SUSPECT and a HEALTHY pod.
-kubectl -n zynotalk-cluster port-forward pod/rtpbridge-<bad> 9111:9100 &
-kubectl -n zynotalk-cluster port-forward pod/rtpbridge-<good> 9112:9100 &
+kubectl -n <namespace> port-forward pod/<bad-pod> 9111:9100 &
+kubectl -n <namespace> port-forward pod/<good-pod> 9112:9100 &
 
 cargo run --example media_probe -- --ws 127.0.0.1:9111 --label bad  --secs 9
 cargo run --example media_probe -- --ws 127.0.0.1:9112 --label good --secs 9
@@ -168,17 +159,15 @@ looked created, but its media leg was dead on arrival.
 ### Still open: the exact trigger — re-ranked 2026-06-09
 We proved the *symptom* (socket never read by the process) and the *defect*
 (unsupervised fire-and-forget recv loop), but not the trigger. A 2026-06-09
-re-analysis of the June 2 incident from retained Loki/Mimir data (plus an
+re-analysis of the June 2 incident from retained logs and metrics (plus an
 adversarial second review) re-ranked the theories. Key evidence:
 
-- **Idle onset.** The wedged pod (up since Jun 1 ~17:00Z) routed media normally
-  until Jun 2 ~00:40Z, then sat idle. Synthetic prober cycles completed cleanly
-  at 01:15, 02:24, 02:25 (7–13 s each); the 06:21 cycle took 30 s (prober
-  timeout?); the 10:13:13 probe got its SDP but its session was never destroyed.
-  Onset is bounded to **02:25–10:13Z (likely ≤06:21)** with ZERO log lines at
-  the transition and zero traffic — overload/backpressure triggers are out.
+- **Idle onset.** The wedged pod routed media normally, then sat idle for
+  hours. Synthetic probes kept completing cleanly for several hours before one
+  hung, bounding the onset to a window with ZERO log lines at the transition
+  and zero traffic — overload/backpressure triggers are out.
 - **The runtime kept scheduling new tasks and serving new TCP fds during the
-  wedge.** At 10:13 and ~12:24, brand-new control-WS TCP connections (and the
+  wedge.** Hours into the wedge, brand-new control-WS TCP connections (and the
   freshly spawned session tasks behind them) worked end to end. So the
   scheduler and reactor were not globally dead. Caveat (from the adversarial
   review): TCP and UDP share the driver but not identical wait states (per-fd
@@ -189,14 +178,14 @@ adversarial second review) re-ranked the theories. Key evidence:
   (`EPOLL_CTL_ADD`) at construction, on the *session* task, inside
   `create_offer`/`from_offer` — before the recv task is spawned. Theory 1's
   "never registers the fd" framing conflated two things.
-- **Port spread.** Failed-endpoint ports (40833, 33081, 51836, RTP 23032)
-  interleave with healthy-period ports (34108, 35726, 57228): if it's datapath,
+- **Port spread.** Failed-endpoint ports interleave with healthy-period ports
+  across the whole range: if it's datapath,
   it is a *generalized* UDP delivery failure to the pod, not a static
   port-range DNAT steal.
 - **"Restart fixes it" does not isolate it in-process**: the Jun 2 mitigation
-  was a pod *delete*; pod churn is exactly what makes svclb/kube-proxy
-  reprogram node NAT/conntrack state. There was also node-level churn inside
-  the onset window (kube-state-metrics moved instances ~08:00Z), and the
+  was a pod *delete*; pod churn is exactly what makes the service load
+  balancer/kube-proxy reprogram node NAT/conntrack state. There was also
+  node-level churn inside the onset window, and the
   May 15 burst hit two pods simultaneously (caveat: contaminated by the
   watchdog false-positives fixed in `fd76dbd` the same day).
 - The first Jun 2 casualty was a **plain RTP** endpoint, so the wedge is
@@ -205,8 +194,8 @@ adversarial second review) re-ranked the theories. Key evidence:
 
 Theories, re-ranked (was 1 > 2 > 3):
 
-1. **Packets never reach the socket** (node/datapath: NAT, conntrack, svclb /
-   kube-proxy reprogramming, kernel drop) — now MOST probable. Fits the strace
+1. **Packets never reach the socket** (node/datapath: NAT, conntrack, service load
+   balancer / kube-proxy reprogramming, kernel drop) — now MOST probable. Fits the strace
    exactly (idle `epoll_wait`, zero `recvfrom` = nothing to deliver), survives
    the coturn and restart counter-arguments per above.
 2. **Recv task polls, but readiness/waker delivery is broken** for UDP fds —
@@ -292,7 +281,7 @@ the wedged pod for ~5 min, grab these (they are what's still missing to close
    against the bad pod; note the `rtpbridge media candidate = <ip>:<port>` it
    prints, and record `kubectl get pod -o wide` (node identity matters if the
    datapath theory is right — check whether wedges correlate with a node or
-   with svclb/kube-proxy/pod churn on it in the onset window).
+   with load-balancer/kube-proxy/pod churn on it in the onset window).
 2. **THE decisive first split — Recv-Q + drops on that endpoint socket, while
    the probe sends continuously:**
    ```bash
@@ -312,10 +301,10 @@ the wedged pod for ~5 min, grab these (they are what's still missing to close
 4. **Task/readiness branch: strace the worker** (needs `CAP_SYS_PTRACE`; the
    container has none, so use an ephemeral debug container):
    ```bash
-   kubectl -n zynotalk-cluster debug <pod> --image=nicolaka/netshoot \
+   kubectl -n <namespace> debug <pod> --image=nicolaka/netshoot \
      --target=rtpbridge --profile=sysadmin -c dbg --attach=false -- sleep 3600
    # then, while a probe drives STUN at the endpoint socket:
-   kubectl -n zynotalk-cluster exec <pod> -c dbg -- \
+   kubectl -n <namespace> exec <pod> -c dbg -- \
      timeout 15 strace -f -p 1 -e trace=%network,epoll_ctl,epoll_wait,recvfrom,sendto -yy -tt
    ```
    Interpretation (corrected 2026-06-09): the fd is `EPOLL_CTL_ADD`-ed at
@@ -341,10 +330,10 @@ When this trigger is finally pinned, update §3 and link the fix.
 
 ## 6. Mitigation
 
-- **Restart the wedged pod:** `kubectl -n zynotalk-cluster delete pod <pod>`.
+- **Restart the wedged pod:** `kubectl -n <namespace> delete pod <pod>`.
   Confirm recovery with the probe on the fresh pod. (2026-06-09 caveat: "it's
   in-process, same node is fine" is no longer safe to assume — pod delete also
-  reprograms svclb/kube-proxy/conntrack node state, which under §3's leading
+  reprograms load-balancer/kube-proxy/conntrack node state, which under §3's leading
   theory may be the actual fix. If the replacement lands on the same node and
   the probe still fails, that's itself decisive data: capture §5 step 3 there.)
 - The supervision alerts (`rtpbridge_webrtc_recv_task_start_timeout_total > 0`,
@@ -364,8 +353,8 @@ When this trigger is finally pinned, update §3 and link the fix.
     self-probe failing ⇒ genuinely in-process. Either way it converts the next
     recurrence into an instant branch verdict and gives the readiness probe a
     real signal.
-  - **Give the bridge-side prober a timeout** — on Jun 2 it hung forever on the
-    10:13 probe (session never destroyed, WS never closed), so the wedge showed
+  - **Give the external synthetic prober a timeout** — on Jun 2 it hung forever
+    on one probe (session never destroyed, WS never closed), so the wedge showed
     up as silence instead of probe failures.
   - **Extend `try_send` + supervision to RTP/RTCP recv tasks**
     (`endpoint_rtp.rs` still uses blocking `send().await` — the original
@@ -379,10 +368,10 @@ When this trigger is finally pinned, update §3 and link the fix.
 
 ## 7. Correlation keys & references
 
-- Client `callId` == SIP `Call-ID`. Bridge log `rtpbridge session created` joins
-  `callId` ⇄ rtpbridge `session_id`. rtpbridge endpoint logs carry
-  `endpoint_id` + `local_addr` (the media socket).
-- Cross-stack methodology: `zynotalk-mobile/docs/BACKEND_INCIDENT_RESEARCH.md`.
+- Have the controller log the client call ID / SIP `Call-ID` alongside the
+  rtpbridge `session_id` it creates, so client, signaling, and media logs can be
+  joined. rtpbridge endpoint logs carry `endpoint_id` + `local_addr` (the media
+  socket).
 - Code: `src/session/endpoint_webrtc.rs` (`start_recv_task`,
   `await_recv_task_started`, `supervise_recv`), `src/session/media_session.rs`
   (`run_media_session` 1 Hz sweep, `create_offer`/`from_offer` call sites),

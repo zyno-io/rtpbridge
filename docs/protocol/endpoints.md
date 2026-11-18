@@ -1,3 +1,7 @@
+---
+description: "rtpbridge endpoint commands for WebRTC and plain RTP/SRTP: offer/answer, ICE restart, re-INVITE, lifecycle, state transitions, and codec negotiation."
+---
+
 # Endpoints
 
 Endpoint commands are grouped by transport:

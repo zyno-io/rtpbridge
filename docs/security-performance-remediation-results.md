@@ -1,3 +1,7 @@
+---
+description: "What changed to address the September 2026 rtpbridge security and performance review, follow-up fixes, validation results, and benchmarks."
+---
+
 # Security and performance remediation results
 
 Implemented September 5, 2026, against `7614703`. All 16 numbered findings have corresponding code changes. The [plan](./security-performance-remediation-plan.md) retains the expanded validation and release checklist. No image was published and no running deployment was changed.

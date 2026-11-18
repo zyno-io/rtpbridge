@@ -1,3 +1,7 @@
+---
+description: "Run rtpbridge in production on Kubernetes, systemd, or Docker, with graceful shutdown, Prometheus metrics, TLS, load balancing, and NAT guidance."
+---
+
 # Deployment
 
 The container and CI release builds statically link the checksum-verified OpenSSL 3.6.4 source built by `scripts/build-openssl.sh`. The binary logs its linked OpenSSL version at startup and rejects older vulnerable releases; system builds support patched 3.5.x (3.5.8+), 3.6.x (3.6.4+), and later release lines. Build-time native dependencies are covered by the [build instructions](./getting-started.md). Container package scanning does not replace reviewing embedded native-library advisories.

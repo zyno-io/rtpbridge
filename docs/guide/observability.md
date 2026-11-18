@@ -1,3 +1,7 @@
+---
+description: "rtpbridge Prometheus metrics, how to interpret them, suggested alerts and dashboards, and per-session statistics for debugging calls."
+---
+
 # Monitoring & Observability
 
 ## Metrics Overview

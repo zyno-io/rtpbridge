@@ -1,3 +1,7 @@
+---
+description: "How rtpbridge is built: one tokio task per session, per-endpoint UDP sockets, an auto-rebuilt routing table, and per-destination audio mixing."
+---
+
 # Architecture
 
 ## Overview

@@ -20,7 +20,11 @@ export default defineConfig({
     ['meta', { name: 'twitter:image', content: ogImage }]
   ],
   transformPageData(pageData) {
-    const title = pageData.title ? `${pageData.title} | ${siteTitle}` : siteTitle
+    const title = !pageData.title
+      ? siteTitle
+      : pageData.frontmatter.titleTemplate === false
+        ? pageData.title
+        : `${pageData.title} | ${siteTitle}`
     const description = pageData.description || siteDescription
     const path = pageData.relativePath
       .replace(/(^|\/)index\.md$/, '$1')

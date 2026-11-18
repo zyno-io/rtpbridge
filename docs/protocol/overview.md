@@ -1,3 +1,7 @@
+---
+description: "The rtpbridge JSON-over-WebSocket control protocol: one session per connection, request and response format, error codes, and graceful shutdown."
+---
+
 # Protocol Overview
 
 rtpbridge is controlled via JSON messages over WebSocket.

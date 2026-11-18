@@ -1,3 +1,7 @@
+---
+description: "Diagnose common rtpbridge failures: SDP and port allocation errors, orphaned sessions, one-way or missing audio, and debugging techniques."
+---
+
 # Troubleshooting
 
 ## Common Failure Modes

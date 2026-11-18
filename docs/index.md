@@ -1,5 +1,8 @@
 ---
 layout: home
+title: "rtpbridge: RTP media routing server in Rust"
+titleTemplate: false
+description: "Open-source RTP media routing server in Rust. Bridges WebRTC and RTP/SRTP, transcodes PCMU, G.722, and Opus, mixes conferences, and records to PCAP."
 hero:
   name: rtpbridge
   text: RTP Media Routing Server

@@ -1,3 +1,7 @@
+---
+description: "Capacity planning for rtpbridge: decode, transcode, and mixing costs per codec, bounded storage and sockets, port budgets, and how to measure."
+---
+
 # Performance and capacity
 
 Capacity depends on the negotiated codecs, fanout, native codec libraries, packet duration, storage, and host scheduler. Measure the intended workload on the deployment host; this project does not establish a universal sessions-per-core or bytes-per-session figure.

@@ -1,3 +1,7 @@
+---
+description: "Why batching WebRTC datagrams into str0m RTP mode before polling output drops packets, how it presented in a soak test, and the fix."
+---
+
 # WebRTC RTP-mode pending-packet loss - incident research / runbook
 
 ## Summary

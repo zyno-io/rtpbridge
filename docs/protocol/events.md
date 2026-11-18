@@ -1,3 +1,7 @@
+---
+description: "Reference for every event rtpbridge sends over the control WebSocket: DTMF, endpoint state, ICE, file, tone, WebSocket audio, transfer, VAD, and more."
+---
+
 # Events Reference
 
 All events are for the session bound to the current connection. Events are JSON objects with an `event` field (string) and a `data` field (object).

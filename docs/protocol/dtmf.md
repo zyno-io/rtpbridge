@@ -1,3 +1,7 @@
+---
+description: "DTMF in rtpbridge: RFC 4733 telephone-event detection and events, sensitive digit input, injecting digits, and forwarding between endpoints."
+---
+
 # DTMF
 
 DTMF uses telephone-event RTP packets (RFC 4733). WebRTC endpoints use payload type 101, and plain RTP/SRTP endpoints use the negotiated telephone-event payload type when present. File, tone, bridge, and WebSocket audio endpoints do not have a telephone-event payload type. DTMF packets are **never transcoded** — they bypass the audio transcode pipeline and are forwarded directly between compatible RTP/WebRTC endpoints, with payload type remapping if needed.

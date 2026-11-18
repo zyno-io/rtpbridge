@@ -1,3 +1,7 @@
+---
+description: "The rtpbridge server.info command: hostname, version, media IPs, and other server-level metadata."
+---
+
 # Server
 
 ## server.info

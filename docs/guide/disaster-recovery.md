@@ -1,3 +1,7 @@
+---
+description: "What happens to rtpbridge sessions and recordings on crash or restart, how applications should recover, and how to plan for redundancy."
+---
+
 # Disaster Recovery
 
 ## Session Recovery After Crash

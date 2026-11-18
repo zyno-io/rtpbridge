@@ -1,3 +1,7 @@
+---
+description: "Play WAV, MP3, OGG, or FLAC from a local file or URL into an rtpbridge session, with seek, pause, looping, caching, and shared prepared playback."
+---
+
 # File Playback
 
 ## endpoint.create_with_file

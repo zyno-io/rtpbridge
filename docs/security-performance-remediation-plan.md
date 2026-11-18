@@ -1,3 +1,8 @@
+---
+title: "Security and performance remediation plan"
+description: "Plan for fixing the September 2026 rtpbridge security and performance review findings, with sequencing, acceptance criteria, and validation."
+---
+
 **Security and performance remediation plan**
 
 Prepared September 5, 2026, against review baseline `7614703`. Status: runtime remediation implemented and reviewed again September 8; validation and release follow-ups are tracked below and in [the implementation report](./security-performance-remediation-results.md). This plan covers all 16 numbered review findings and the additional WebSocket buffering, allocation, PCAP conversion, deployment, dependency, and documentation issues. Finding numbers below refer to that review.

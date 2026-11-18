@@ -1,3 +1,7 @@
+---
+description: "Configure rtpbridge with CLI flags and TOML: listen addresses, media IPs, RTP and WebRTC port ranges, TLS, HMAC auth, limits, and playback policy."
+---
+
 # Configuration
 
 rtpbridge is configured via CLI arguments and/or a TOML config file. CLI arguments override config file values.

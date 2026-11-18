@@ -1,3 +1,7 @@
+---
+description: "Stream raw PCM audio to and from an rtpbridge session over a WebSocket: endpoint lifecycle, connect tokens, wire format, and events."
+---
+
 # WebSocket audio endpoint
 
 A `websocket` endpoint streams raw PCM audio to/from an external peer over a

@@ -1,3 +1,7 @@
+---
+description: "Create, attach, inspect, list, and destroy rtpbridge media sessions, and bridge audio between sessions."
+---
+
 # Sessions
 
 ## session.create

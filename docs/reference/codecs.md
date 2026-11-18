@@ -1,3 +1,7 @@
+---
+description: "Codecs supported by rtpbridge (PCMU, G.722, Opus), automatic transcoding and resampling, ptime, telephone-event, and source-aware negotiation."
+---
+
 # Codecs
 
 rtpbridge supports three audio codecs with automatic transcoding between them.

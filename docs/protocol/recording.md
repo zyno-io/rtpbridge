@@ -1,3 +1,7 @@
+---
+description: "Record rtpbridge sessions or single legs to PCAP with accurate timestamps and codec descriptors, and decode them to audio with pcap2audio."
+---
+
 # Recording
 
 Recording captures decrypted **inbound** RTP and RTCP — what each source produces —

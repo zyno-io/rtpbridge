@@ -1,3 +1,7 @@
+---
+description: "Runbook for a WebRTC failure where new endpoints never read their UDP socket, so ICE never completes: symptoms, root-cause theories, and capture steps."
+---
+
 # WebRTC receive-task wedge — incident research / runbook
 
 **One-line:** On an affected pod, *every* new WebRTC endpoint silently fails to

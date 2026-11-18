@@ -1,3 +1,7 @@
+---
+description: "Detect fax CNG (1100 Hz) and CED (2100 Hz) tones on an rtpbridge endpoint with Goertzel analysis, so your controller can move the call to T.38."
+---
+
 # Fax Tone Detection
 
 Fax detection monitors an endpoint's incoming audio for the two in-band tones that flank the start of a T.30 fax call and emits an event when one is heard. It runs alongside [VAD](vad.md) — both share a single PCM decode of the inbound stream — and is independent of recording.

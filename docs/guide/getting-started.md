@@ -1,3 +1,7 @@
+---
+description: "Build rtpbridge from source, run the server, and drive your first media session over the WebSocket control protocol."
+---
+
 # Getting Started
 
 ## Prerequisites

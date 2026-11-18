@@ -1,3 +1,7 @@
+---
+description: "SRTP in rtpbridge: SDES key exchange, AES_CM_128_HMAC_SHA1_80, optional SRTP, key lifetimes, rekeying, and how WebRTC DTLS-SRTP differs."
+---
+
 # SRTP
 
 rtpbridge supports SRTP encryption for plain RTP endpoints using SDES key exchange.

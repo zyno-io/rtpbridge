@@ -1,3 +1,7 @@
+---
+description: "Subscribe to periodic rtpbridge session statistics or take snapshots: per-endpoint packets, loss, jitter, RTT, and optional diagnostics."
+---
+
 # Statistics
 
 ## stats.subscribe

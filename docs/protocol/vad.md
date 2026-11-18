@@ -1,3 +1,7 @@
+---
+description: "Voice activity detection on rtpbridge endpoints: speech-start and silence events for IVR, voicemail, and LLM voice agents."
+---
+
 # Voice Activity Detection
 
 VAD monitors an endpoint's incoming audio and emits events when speech starts or silence persists. It is **completely independent of recording** — they can be used separately or together.

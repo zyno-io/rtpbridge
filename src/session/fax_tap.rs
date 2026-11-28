@@ -59,7 +59,7 @@ pub fn check_fax_timeouts(fax_detectors: &mut HashMap<EndpointId, FaxDetector>) 
 ///
 /// `sample_rate` is the rate of the PCM (i.e. the endpoint's *negotiated* codec
 /// rate at decode time). If the detector was created for a different rate — e.g.
-/// `fax_detect.start` ran before the SDP answer finalised the codec — it is
+/// `fax_detect.start` ran before the SDP answer finalized the codec — it is
 /// rebuilt at the correct rate so the Goertzel bins line up. Without this, a
 /// detector latched at 8 kHz would silently miss tones in 16/48 kHz audio.
 pub fn feed_fax(

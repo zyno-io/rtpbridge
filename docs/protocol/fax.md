@@ -17,7 +17,7 @@ Detection is **notification only**: rtpbridge is a media router, so reacting to 
 
 Detection uses the Goertzel algorithm over 20ms frames, probing a small band of frequencies around each nominal tone so that compliant but off-nominal transmitters are still caught (T.30 permits CNG at 1100 ±38 Hz). A tone must dominate the frame energy for ~160ms before its onset event fires (this debounces transient speech/music). Detection stays armed for the life of the detector — after a tone ends, a later occurrence (the next CNG burst, or a fresh call) fires again.
 
-CNG/CED are narrowband pure tones that survive the voice codecs carriers use, so detection runs on the leg's **native codec** — G.711, G.722, or Opus. The endpoint's negotiated codec is decoded to PCM (shared with VAD) and analysed at its source rate. This is what makes fax-on-voice-line detection possible.
+CNG/CED are narrowband pure tones that survive the voice codecs carriers use, so detection runs on the leg's **native codec** — G.711, G.722, or Opus. The endpoint's negotiated codec is decoded to PCM (shared with VAD) and analyzed at its source rate. This is what makes fax-on-voice-line detection possible.
 
 This is **tone** detection only. The subsequent T.30 fax *image* data is a high-rate modem carrier that does **not** survive wideband/lossy transcoding (G.722/Opus) or mixing — so once a tone is detected, the controller must move the call to a fax path (T.38 or G.711 pass-through) before the image phase begins.
 

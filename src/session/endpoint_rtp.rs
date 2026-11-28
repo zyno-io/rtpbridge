@@ -279,7 +279,7 @@ impl RtpEndpoint {
         self.rtcp_stats.reset_remote_receiver_report();
 
         // A new SSRC starts a fresh SRTP stream on the wire: the
-        // peer (re-)initialises its per-SSRC rollover counter (ROC) at 0 when it
+        // peer (re-)initializes its per-SSRC rollover counter (ROC) at 0 when it
         // first sees the new SSRC. Per-SSRC TX state (RFC 3711 §3.2.1) makes the
         // new SSRC start at ROC 0 on its own. Retired stream state stays tracked
         // for this key so an SSRC cannot regain packet lifetime by rotating away

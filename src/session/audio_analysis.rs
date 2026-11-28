@@ -106,7 +106,7 @@ pub fn process_analysis(
             AnalysisPcm::DecoderInitFailed(err) => {
                 // Surface the decoder failure to whichever analyser(s) requested
                 // the decode. Carriers deliver voice (and thus fax CNG/CED tones)
-                // over G.722/Opus, whose decoders can fail to initialise, so the
+                // over G.722/Opus, whose decoders can fail to initialize, so the
                 // fax side needs its own signal — it is not PCMU-only.
                 if want_vad {
                     super::media_session::emit_event(

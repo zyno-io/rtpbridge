@@ -44,7 +44,7 @@ const RELEASE_FRAMES: u32 = 5;
 /// spectrum yields far less. 0.20 cleanly separates the two.
 const FRACTION_THRESHOLD: f64 = 0.20;
 
-/// Minimum mean-square sample energy for a frame to be analysed at all. Rejects
+/// Minimum mean-square sample energy for a frame to be analyzed at all. Rejects
 /// near-silence (where rounding noise could otherwise spike a bin) and avoids a
 /// divide-by-(near-)zero in the fraction test. ~RMS 7 on the i16 scale.
 const MIN_MEAN_SQUARE: f64 = 50.0;
@@ -171,7 +171,7 @@ impl FaxDetector {
     /// tone onsets detected across the whole-frames now available.
     pub fn process(&mut self, pcm: &[i16]) -> Vec<FaxTone> {
         // Self-detect an input gap: if audio paused longer than REARM_GAP since
-        // the previous call, the prior tone has ended — re-arm before analysing
+        // the previous call, the prior tone has ended — re-arm before analyzing
         // the resumed stream. Doing this here (not only in check_timeout) means
         // re-arming does not depend on the session loop calling check_timeout
         // during the gap; a post-gap packet arriving first still re-arms.

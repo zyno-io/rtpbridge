@@ -63,7 +63,7 @@ const WEBRTC_OPUS_RTP_CLOCK_HZ: u32 = 48_000;
 
 /// Grace window for a per-endpoint UDP recv task to reach its receive loop after
 /// being spawned. The task normally starts in well under a millisecond; if it
-/// has not signalled liveness within this window the session's liveness sweep
+/// has not signaled liveness within this window the session's liveness sweep
 /// flags the never-started variant (the runtime did not schedule/register the
 /// socket reader) and increments `webrtc_recv_task_start_timeout`. Checked off
 /// the hot path (in the 1 Hz sweep), so it never blocks endpoint creation or the
@@ -228,7 +228,7 @@ pub struct WebRtcEndpoint {
     /// past `recv_start_deadline` means the runtime never scheduled/registered
     /// the reader instead of silently dropping all media.
     recv_started: Arc<AtomicBool>,
-    /// When the current recv task must have signalled `recv_started` by. Set on
+    /// When the current recv task must have signaled `recv_started` by. Set on
     /// each (re)start; `None` before the first start. The sweep flags a wedge if
     /// the deadline passes with `recv_started` still false.
     recv_start_deadline: Option<Instant>,

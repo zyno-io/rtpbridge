@@ -700,7 +700,7 @@ async fn test_accept_answer_with_rtcp_mux_updates_addr() {
 #[tokio::test]
 async fn test_bump_outbound_ssrc_resets_srtp_tx_roc() {
     // Regression for post-hold one-way audio. On unhold the outbound SSRC is
-    // rotated via bump_outbound_ssrc(); the peer re-initialises its per-SSRC
+    // rotated via bump_outbound_ssrc(); the peer re-initializes its per-SSRC
     // ROC at 0 for the new SSRC, so our SRTP TX ROC must reset too. Without
     // the reset, a stale highest_seq in the upper half (> 0x8000) plus the
     // post-bump low sequence number spuriously bumps TX ROC to 1. The auth

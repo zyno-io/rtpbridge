@@ -240,7 +240,7 @@ fn run() -> anyhow::Result<()> {
                 );
                 let Some(codec) = codec_from_descriptor(&desc) else {
                     // Unsupported codec (e.g. PCMA): bind the frame so its media is
-                    // recognised-and-skipped rather than counted as unbound.
+                    // recognized-and-skipped rather than counted as unbound.
                     addr_to_endpoint.insert((src, dst), desc.endpoint_id.clone());
                     continue;
                 };
